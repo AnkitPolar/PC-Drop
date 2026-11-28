@@ -1,0 +1,24 @@
+# Build & Installer Outputs
+build/
+dist/
+Output/
+*.spec
+*.exe
+
+# Source icon draft (keep icon.ico)
+pd_icon.jpg
+pd_icon.jpeg
+pd_icon.png
+
+# Python Cache & Virtual Environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# Local Config & Partial Transfers
+.pc_drop_config.json
+*.part
+*.meta.json
+*.tmp
