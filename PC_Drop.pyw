@@ -1,7 +1,7 @@
-import sys
 import concurrent.futures
 import ctypes
 import http.client
+import io
 import json
 import os
 import platform
@@ -9,6 +9,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -44,7 +45,7 @@ DEVICE_ID = str(uuid.uuid4())[:8]
 DEVICE_NAME = socket.gethostname()
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".pc_drop_config.json")
 
-# Modern Obsidian Palette (inspired by your reference image)
+# Obsidian Dark Palette
 C_BG = "#11131c"
 C_SIDEBAR = "#161925"
 C_CARD = "#1b1f2e"
@@ -56,29 +57,102 @@ C_ACCENT_HOV = "#4f46e5"
 C_SKY = "#38bdf8"
 C_GREEN = "#10b981"
 C_GREEN_HOV = "#059669"
-C_GREEN_BG = "#102822"
 C_RED = "#f87171"
 C_RED_HOV = "#3b1f29"
 C_TEXT = "#f1f5f9"
 C_MUTED = "#8b95b0"
 C_DIM = "#5c6682"
 
+_CACHED_ICON_PNG = None
+_CACHED_ICON_ICO = None
+
+
+def get_icon_path():
+    """Finds icon.ico whether running from PyInstaller bundle, EXE folder, or .pyw script."""
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, "icon.ico"))
+    if getattr(sys, "frozen", False):
+        candidates.append(os.path.join(os.path.dirname(sys.executable), "icon.ico"))
+    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "icon.ico"))
+    for p in candidates:
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def get_web_icon_png():
+    """Returns PNG bytes of icon.ico for mobile favicon, header, and Android PWA icon."""
+    global _CACHED_ICON_PNG
+    if _CACHED_ICON_PNG is not None:
+        return _CACHED_ICON_PNG
+    ico = get_icon_path()
+    if ico and HAS_QR:
+        try:
+            with Image.open(ico) as im:
+                im = im.convert("RGBA").resize((256, 256), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                im.save(buf, format="PNG")
+                _CACHED_ICON_PNG = buf.getvalue()
+                return _CACHED_ICON_PNG
+        except Exception:
+            pass
+    return None
+
+
+def get_web_icon_ico():
+    global _CACHED_ICON_ICO
+    if _CACHED_ICON_ICO is not None:
+        return _CACHED_ICON_ICO
+    ico = get_icon_path()
+    if ico:
+        try:
+            with open(ico, "rb") as f:
+                _CACHED_ICON_ICO = f.read()
+                return _CACHED_ICON_ICO
+        except Exception:
+            pass
+    return None
+
+
+def set_windows_app_id():
+    if platform.system() == "Windows":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AnkitPolar.PCDrop.App.1")
+        except Exception:
+            pass
+
 
 def apply_dark_titlebar(window):
-    """Applies native Windows 11 dark title bar matching #11131c."""
     if platform.system() != "Windows":
         return
     try:
-        window.update()
+        window.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
         val = ctypes.c_int(2)
         for attr in (20, 19):
             ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val))
-        # Set caption color to #11131c (COLORREF is 0x00BBGGRR)
-        color = ctypes.c_int(0x001C1311)
+        color = ctypes.c_int(0x001C1311)  # #11131c in 0x00BBGGRR
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(color), ctypes.sizeof(color))
     except Exception:
         pass
+
+
+def apply_window_branding(window):
+    """Applies dark title bar and overrides CustomTkinter's delayed default icon on any window/modal."""
+    apply_dark_titlebar(window)
+    ico = get_icon_path()
+    if ico:
+        def _set_icon():
+            try:
+                if window.winfo_exists():
+                    window.iconbitmap(ico)
+            except Exception:
+                pass
+        _set_icon()
+        window.after(60, _set_icon)
+        window.after(260, _set_icon)
 
 
 def load_upload_dir():
@@ -358,7 +432,6 @@ def cleanup_session_partials(session_id):
 
 
 def cancel_incoming_single_file(session_id, safe_name):
-    """Cancels ONE file in an incoming session without disturbing the others."""
     with sessions_guard:
         sess = transfer_sessions.get(session_id)
         if not sess:
@@ -591,7 +664,7 @@ def get_active_devices():
     return devices
 
 
-# ---- PC -> PHONE PUSH ENGINE (WITH PER-FILE CANCEL) ----
+# ---- PC -> PHONE PUSH ENGINE ----
 def cancel_push_single_file(offer_id, file_id):
     with pushes_guard:
         offer = outgoing_pushes.get(offer_id)
@@ -734,7 +807,7 @@ def create_phone_push_offer(file_paths, target_client_id=None, target_name="Phon
     return offer_id
 
 
-# ---- NATIVE PC -> PC SENDER ENGINE (WITH PER-FILE CANCEL) ----
+# ---- NATIVE PC -> PC SENDER ENGINE ----
 def send_files_to_peer_thread(target_ip, target_port, target_name, file_paths, on_finish=None):
     transfer_id = "send_" + str(uuid.uuid4())[:8]
     cancel_ev = threading.Event()
@@ -1176,6 +1249,13 @@ def download_from_peer_thread(target_ip, target_port, remote_path, filename, tot
             ui_update_transfer(transfer_id, f"Download failed: {str(e)[:40]}", 0.0, {"0": (0.0, "Failed")}, state="cancelled")
 
 
+FALLBACK_PD_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#6366f1"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient></defs>
+  <rect width="192" height="192" rx="42" fill="#11131c"/>
+  <text x="96" y="126" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="94" font-weight="800" fill="url(#g)">Pd</text>
+</svg>"""
+
+
 MANIFEST_JSON = """{
   "name": "PC Drop — Local File Transfer",
   "short_name": "PC Drop",
@@ -1185,9 +1265,9 @@ MANIFEST_JSON = """{
   "theme_color": "#11131c",
   "icons": [
     {
-      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 192 192'%3E%3Crect width='192' height='192' rx='40' fill='%236366f1'/%3E%3Cpath d='M96 44v76m0-76l-28 28m28-28l28 28M48 136h96' stroke='white' stroke-width='16' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E",
-      "sizes": "192x192",
-      "type": "image/svg+xml"
+      "src": "/icon.png",
+      "sizes": "256x256",
+      "type": "image/png"
     }
   ]
 }"""
@@ -1200,6 +1280,8 @@ APP_HTML = r"""<!DOCTYPE html>
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <meta name="theme-color" content="#11131c">
   <meta name="apple-mobile-web-app-capable" content="yes">
+  <link rel="icon" type="image/png" href="/icon.png">
+  <link rel="apple-touch-icon" href="/icon.png">
   <link rel="manifest" href="/manifest.json">
   <title>PC Drop</title>
   <style>
@@ -1253,8 +1335,10 @@ APP_HTML = r"""<!DOCTYPE html>
     }
     .dot { width: 7px; height: 7px; background: var(--success); border-radius: 50%; }
     .header { text-align: center; margin-bottom: 16px; }
+    .brand-row { display: inline-flex; align-items: center; gap: 10px; }
+    .brand-icon { width: 34px; height: 34px; border-radius: 8px; display: block; }
     .header h1 { font-size: 1.4rem; font-weight: 700; letter-spacing: -0.02em; }
-    .header p { color: var(--muted); font-size: 0.82rem; margin-top: 2px; }
+    .header p { color: var(--muted); font-size: 0.82rem; margin-top: 4px; }
 
     .tabs {
       display: grid;
@@ -1406,7 +1490,7 @@ APP_HTML = r"""<!DOCTYPE html>
     .badge.dl { background: rgba(99, 102, 241, 0.18); color: #a5b4fc; border: 1px solid rgba(99, 102, 241, 0.35); }
     .badge.open { background: rgba(251, 191, 36, 0.14); color: var(--warn); }
 
-    .btn-row { display: flex; gap: 10px; margin-top: 14px; }
+    .btn-row { display: flex; gap: 10px; margin-top: 14px; flex-shrink: 0; }
     .btn {
       flex: 1;
       padding: 13px;
@@ -1482,10 +1566,14 @@ APP_HTML = r"""<!DOCTYPE html>
       padding: 20px 18px;
       width: 100%;
       max-width: 450px;
+      max-height: 90vh;
+      display: flex;
+      flex-direction: column;
       box-shadow: 0 25px 60px rgba(0, 0, 0, 0.65);
     }
-    .modal-card h2 { font-size: 1.2rem; text-align: center; margin-bottom: 4px; }
-    .modal-sub { font-size: 0.82rem; color: var(--sky); text-align: center; margin-bottom: 12px; font-weight: 600; }
+    .modal-card h2 { font-size: 1.2rem; text-align: center; margin-bottom: 4px; flex-shrink: 0; }
+    .modal-sub { font-size: 0.82rem; color: var(--sky); text-align: center; margin-bottom: 10px; font-weight: 600; flex-shrink: 0; }
+    #pushFileList { flex: 1 1 auto; min-height: 60px; max-height: 45vh; margin-top: 0; }
   </style>
 </head>
 <body>
@@ -1496,7 +1584,10 @@ APP_HTML = r"""<!DOCTYPE html>
     </div>
 
     <div class="header">
-      <h1>PC Drop</h1>
+      <div class="brand-row">
+        <img class="brand-icon" src="/icon.png" alt="Pd">
+        <h1>PC Drop</h1>
+      </div>
       <p>Keep open to send or receive files with PC</p>
     </div>
 
@@ -1534,7 +1625,6 @@ APP_HTML = r"""<!DOCTYPE html>
       <div class="file-list" id="pcFileList" style="margin-top:0; max-height: 310px;"></div>
     </div>
 
-    <!-- PROGRESS + CANCEL ALL PANEL (HIDDEN WHEN IDLE) -->
     <div class="progress-wrap" id="progressWrap">
       <div class="progress-stats">
         <span id="pct">0%</span>
@@ -1555,7 +1645,7 @@ APP_HTML = r"""<!DOCTYPE html>
     <div class="modal-card">
       <h2>Incoming from PC</h2>
       <div class="modal-sub" id="pushModalSub">PC wants to send files</div>
-      <div class="file-list" id="pushFileList" style="max-height:240px;"></div>
+      <div class="file-list" id="pushFileList"></div>
       <div class="status-note" id="pushStatusNote" style="margin-top:10px;"></div>
       <div class="btn-row" id="pushActionRow">
         <button class="btn success" id="pushAcceptBtn" onclick="acceptIncomingPush()">Accept &amp; Save</button>
@@ -1622,7 +1712,6 @@ APP_HTML = r"""<!DOCTYPE html>
       document.getElementById('netLabel').textContent = `${d.device} • ${d.network}`;
     }).catch(() => {});
 
-    // ---- LIVE PHONE PRESENCE ----
     async function startPhonePresence() {
       try {
         await fetch('/api/client/register', {
@@ -1825,7 +1914,6 @@ APP_HTML = r"""<!DOCTYPE html>
     function stopPushStatusPoll() { if (pushPollTimer) { clearInterval(pushPollTimer); pushPollTimer = null; } }
     function closePushModal() { stopPushStatusPoll(); activePushOffer = null; document.getElementById('pushModal').classList.remove('open'); }
 
-    // ---- TABS & PC EXPLORER ----
     function switchTab(tab) {
       document.getElementById('tabUpload').classList.toggle('active', tab === 'upload');
       document.getElementById('tabDownload').classList.toggle('active', tab === 'download');
@@ -1901,7 +1989,6 @@ APP_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    // ---- KEEP-ALIVE & NOTIFICATIONS ----
     function createKeepAliveWavUrl() {
       const sampleRate = 8000, numSamples = sampleRate * 2;
       const buffer = new ArrayBuffer(44 + numSamples * 2);
@@ -1966,7 +2053,6 @@ APP_HTML = r"""<!DOCTYPE html>
       });
     }
 
-    // ---- UPLOAD QUEUE WITH PER-FILE CANCEL (✕) ----
     function refreshUploadBtn() {
       if (isRunning) return;
       const pending = queue.filter(q => q.status === 'queued');
@@ -2682,6 +2768,35 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
 
+        elif parsed.path == "/icon.png":
+            png_bytes = get_web_icon_png()
+            if png_bytes:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Cache-Control", "public, max-age=3600")
+                self.send_header("Content-Length", str(len(png_bytes)))
+                self.end_headers()
+                self.wfile.write(png_bytes)
+            else:
+                svg_bytes = FALLBACK_PD_SVG.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Content-Length", str(len(svg_bytes)))
+                self.end_headers()
+                self.wfile.write(svg_bytes)
+
+        elif parsed.path == "/favicon.ico":
+            ico_bytes = get_web_icon_ico()
+            if ico_bytes:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/x-icon")
+                self.send_header("Cache-Control", "public, max-age=3600")
+                self.send_header("Content-Length", str(len(ico_bytes)))
+                self.end_headers()
+                self.wfile.write(ico_bytes)
+            else:
+                self.send_error(404)
+
         elif parsed.path == "/network_info":
             self._send_json({"device": DEVICE_NAME, "network": get_connected_network_name(), "ip": get_local_ip()})
 
@@ -3239,7 +3354,8 @@ def open_peer_browser(root, peer_name, peer_ip, peer_port):
     win = ctk.CTkToplevel(root, fg_color=C_BG)
     win.title(f"Browse {peer_name} ({peer_ip})")
     win.geometry("680x560")
-    apply_dark_titlebar(win)
+    win.minsize(560, 440)
+    apply_window_branding(win)
 
     cur_path = ["__DRIVES__"]
     parent_path = [None]
@@ -3384,14 +3500,30 @@ def open_peer_browser(root, peer_name, peer_ip, peer_port):
 def open_push_qr_modal(root, offer_id, file_count):
     modal = ctk.CTkToplevel(root, fg_color=C_BG)
     modal.title("Send to Phone")
-    modal.geometry("380x380")
-    modal.resizable(False, False)
+    modal.geometry("400x410")
+    modal.minsize(380, 390)
     modal.attributes("-topmost", True)
-    apply_dark_titlebar(modal)
+    apply_window_branding(modal)
 
     target_url = f"http://{get_local_ip()}:{PORT}/?push={offer_id}"
 
-    ctk.CTkLabel(modal, text=f"Scan to Receive {file_count} File(s)", text_color=C_TEXT, font=("Segoe UI", 16, "bold")).pack(pady=(20, 4))
+    # Anchor bottom action buttons first so they never clip on scaled displays
+    btn_r = ctk.CTkFrame(modal, fg_color="transparent")
+    btn_r.pack(side="bottom", pady=(8, 18))
+
+    def copy_link():
+        root.clipboard_clear()
+        root.clipboard_append(target_url)
+        copy_b.configure(text="Copied!")
+
+    copy_b = ctk.CTkButton(btn_r, text="Copy Link", width=114, height=34, corner_radius=8, fg_color=C_ACCENT, hover_color=C_ACCENT_HOV, command=copy_link)
+    copy_b.pack(side="left", padx=6)
+    ctk.CTkButton(
+        btn_r, text="Close", width=96, height=34, corner_radius=8,
+        fg_color=C_CARD, hover_color=C_HOVER, border_width=1, border_color=C_BORDER, command=modal.destroy
+    ).pack(side="right", padx=6)
+
+    ctk.CTkLabel(modal, text=f"Scan to Receive {file_count} File(s)", text_color=C_TEXT, font=("Segoe UI", 16, "bold")).pack(pady=(18, 4))
     ctk.CTkLabel(modal, text=target_url, text_color=C_SKY, font=("Segoe UI", 11)).pack(pady=(0, 12))
 
     if HAS_QR:
@@ -3405,21 +3537,6 @@ def open_push_qr_modal(root, offer_id, file_count):
         lbl = ctk.CTkLabel(qr_holder, image=ctk_img, text="")
         lbl.image = ctk_img
         lbl.pack(padx=8, pady=8)
-
-    btn_r = ctk.CTkFrame(modal, fg_color="transparent")
-    btn_r.pack(pady=(14, 12))
-
-    def copy_link():
-        root.clipboard_clear()
-        root.clipboard_append(target_url)
-        copy_b.configure(text="Copied!")
-
-    copy_b = ctk.CTkButton(btn_r, text="Copy Link", width=110, height=34, corner_radius=8, fg_color=C_ACCENT, hover_color=C_ACCENT_HOV, command=copy_link)
-    copy_b.pack(side="left", padx=6)
-    ctk.CTkButton(
-        btn_r, text="Close", width=95, height=34, corner_radius=8,
-        fg_color=C_CARD, hover_color=C_HOVER, border_width=1, border_color=C_BORDER, command=modal.destroy
-    ).pack(side="right", padx=6)
 
     return modal
 
@@ -3441,6 +3558,7 @@ def start_http_server():
 def launch_gui():
     global ALLOW_ALL_DRIVES, approval_prompt_callback
 
+    set_windows_app_id()
     os.makedirs(UPLOAD_DIR, exist_ok=True)
     start_http_server()
     start_discovery_service()
@@ -3451,20 +3569,14 @@ def launch_gui():
 
     ctk.set_appearance_mode("dark")
     root = ctk.CTk(fg_color=C_BG)
-    root.title(f"PC Drop")
-    root.geometry("860x590")
-    root.minsize(780, 520)
-    apply_dark_titlebar(root)
-    base_dir = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
-    icon_path = os.path.join(base_dir, "icon.ico")
-    if os.path.isfile(icon_path):
-        root.iconbitmap(icon_path)
-        root.after(250, lambda: root.iconbitmap(icon_path))
+    root.title("PC Drop")
+    root.geometry("900x620")
+    root.minsize(800, 560)
+    apply_window_branding(root)
 
     url = f"http://{get_local_ip()}:{PORT}/"
     net_name = get_connected_network_name()
 
-    # Main 2-column layout: Sidebar (left) + Content & Transfer Drawer (right)
     root.grid_columnconfigure(0, weight=0, minsize=220)
     root.grid_columnconfigure(1, weight=1)
     root.grid_rowconfigure(0, weight=1)
@@ -3474,25 +3586,35 @@ def launch_gui():
     sidebar.grid(row=0, column=0, sticky="nsew")
     sidebar.grid_propagate(False)
 
-    # Subtle right border separator
     ctk.CTkFrame(sidebar, width=1, fg_color=C_BORDER, corner_radius=0).place(relx=1.0, rely=0, relheight=1.0, anchor="ne")
 
-    # Brand header
     brand_box = ctk.CTkFrame(sidebar, fg_color="transparent")
     brand_box.pack(fill="x", padx=20, pady=(24, 22))
 
-    logo_badge = ctk.CTkLabel(
-        brand_box, text="⇅", width=36, height=36, corner_radius=10,
-        fg_color=C_ACCENT, text_color="#ffffff", font=("Segoe UI", 17, "bold")
-    )
-    logo_badge.pack(side="left", padx=(0, 10))
+    # Show actual Pd icon in sidebar (falls back cleanly to styled 'Pd' badge)
+    ico_path = get_icon_path()
+    logo_done = False
+    if ico_path and HAS_QR:
+        try:
+            im = Image.open(ico_path).convert("RGBA").resize((38, 38), Image.Resampling.LANCZOS)
+            logo_ctk = ctk.CTkImage(light_image=im, dark_image=im, size=(38, 38))
+            logo_lbl = ctk.CTkLabel(brand_box, image=logo_ctk, text="")
+            logo_lbl.image = logo_ctk
+            logo_lbl.pack(side="left", padx=(0, 10))
+            logo_done = True
+        except Exception:
+            pass
+    if not logo_done:
+        ctk.CTkLabel(
+            brand_box, text="Pd", width=38, height=38, corner_radius=10,
+            fg_color=C_ACCENT, text_color="#ffffff", font=("Segoe UI", 16, "bold")
+        ).pack(side="left", padx=(0, 10))
 
     brand_txt = ctk.CTkFrame(brand_box, fg_color="transparent")
     brand_txt.pack(side="left", fill="x")
     ctk.CTkLabel(brand_txt, text="PC Drop", anchor="w", text_color=C_TEXT, font=("Segoe UI", 17, "bold")).pack(anchor="w")
     ctk.CTkLabel(brand_txt, text=DEVICE_NAME, anchor="w", text_color=C_MUTED, font=("Segoe UI", 11)).pack(anchor="w")
 
-    # Navigation pills
     nav_frame = ctk.CTkFrame(sidebar, fg_color="transparent")
     nav_frame.pack(fill="x", padx=14)
 
@@ -3525,7 +3647,6 @@ def launch_gui():
     )
     nav_send_btn.pack(fill="x")
 
-    # Bottom sidebar network card
     net_card = ctk.CTkFrame(sidebar, fg_color=C_CARD, corner_radius=12, border_width=1, border_color=C_BORDER)
     net_card.pack(side="bottom", fill="x", padx=14, pady=16)
 
@@ -3557,7 +3678,7 @@ def launch_gui():
     workspace.grid(row=0, column=1, sticky="nsew")
 
     content_area = ctk.CTkFrame(workspace, fg_color="transparent")
-    content_area.pack(fill="both", expand=True, padx=24, pady=(20, 10))
+    content_area.pack(fill="both", expand=True, padx=24, pady=(20, 12))
 
     # ----------------- RECEIVE VIEW -----------------
     recv_view = ctk.CTkFrame(content_area, fg_color="transparent")
@@ -3570,14 +3691,13 @@ def launch_gui():
         anchor="w",
         text_color=C_MUTED,
         font=("Segoe UI", 12),
-    ).pack(anchor="w", pady=(2, 16))
+    ).pack(anchor="w", pady=(2, 14))
 
-    # Hero card (QR left, details & controls right)
     hero = ctk.CTkFrame(recv_view, fg_color=C_CARD, corner_radius=16, border_width=1, border_color=C_BORDER)
-    hero.pack(fill="x", pady=(0, 14))
+    hero.pack(fill="x", pady=(0, 12))
 
     qr_frame = ctk.CTkFrame(hero, fg_color="#ffffff", corner_radius=12)
-    qr_frame.pack(side="left", padx=20, pady=20)
+    qr_frame.pack(side="left", padx=18, pady=18)
     qr_lbl = ctk.CTkLabel(qr_frame, text="")
     qr_lbl.pack(padx=8, pady=8)
 
@@ -3587,25 +3707,25 @@ def launch_gui():
         qr = qrcode.QRCode(box_size=6, border=1)
         qr.add_data(target_url)
         qr.make(fit=True)
-        img = qr.make_image(fill_color="#11131c", back_color="#ffffff").resize((156, 156))
-        ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(156, 156))
+        img = qr.make_image(fill_color="#11131c", back_color="#ffffff").resize((148, 148))
+        ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(148, 148))
         qr_lbl.configure(image=ctk_img)
         qr_lbl.image = ctk_img
 
     update_qr(url)
 
     hero_info = ctk.CTkFrame(hero, fg_color="transparent")
-    hero_info.pack(side="left", fill="both", expand=True, padx=(4, 20), pady=20)
+    hero_info.pack(side="left", fill="both", expand=True, padx=(4, 18), pady=18)
 
     ctk.CTkLabel(hero_info, text="PHONE CONNECTION LINK", anchor="w", text_color=C_DIM, font=("Segoe UI", 10, "bold")).pack(anchor="w")
     url_lbl = ctk.CTkLabel(hero_info, text=url, anchor="w", text_color=C_SKY, font=("Segoe UI", 16, "bold"))
-    url_lbl.pack(anchor="w", pady=(2, 14))
+    url_lbl.pack(anchor="w", pady=(2, 12))
 
     ctk.CTkLabel(hero_info, text="SAVE / DOWNLOAD LOCATION", anchor="w", text_color=C_DIM, font=("Segoe UI", 10, "bold")).pack(anchor="w")
-    folder_lbl = ctk.CTkLabel(hero_info, text=short_path(UPLOAD_DIR, 42), anchor="w", text_color=C_TEXT, font=("Segoe UI", 12))
+    folder_lbl = ctk.CTkLabel(hero_info, text=short_path(UPLOAD_DIR, 44), anchor="w", text_color=C_TEXT, font=("Segoe UI", 12))
     folder_lbl.pack(anchor="w", pady=(2, 12))
 
-    folder_change_listeners.append(lambda new_dir: folder_lbl.configure(text=short_path(new_dir, 42)))
+    folder_change_listeners.append(lambda new_dir: folder_lbl.configure(text=short_path(new_dir, 44)))
 
     def open_folder():
         os.makedirs(UPLOAD_DIR, exist_ok=True)
@@ -3631,12 +3751,11 @@ def launch_gui():
         font=("Segoe UI", 12, "bold"), command=change_folder
     ).pack(side="left")
 
-    # Settings card
     opt_card = ctk.CTkFrame(recv_view, fg_color=C_CARD, corner_radius=14, border_width=1, border_color=C_BORDER)
     opt_card.pack(fill="x")
 
     opt_left = ctk.CTkFrame(opt_card, fg_color="transparent")
-    opt_left.pack(side="left", padx=18, pady=14, expand=True, fill="x")
+    opt_left.pack(side="left", padx=18, pady=12, expand=True, fill="x")
     ctk.CTkLabel(opt_left, text="Allow Browsing All PC Drives", anchor="w", text_color=C_TEXT, font=("Segoe UI", 13, "bold")).pack(anchor="w")
     ctk.CTkLabel(
         opt_left, text="Let connected devices browse C:\\, D:\\, E:\\, Desktop & Downloads.",
@@ -3700,14 +3819,12 @@ def launch_gui():
         command=send_via_qr_to_phone,
     ).pack(side="right", pady=6)
 
-    # Split Send body: Left = Selected Files, Right = Nearby Devices
     send_grid = ctk.CTkFrame(send_view, fg_color="transparent")
     send_grid.pack(fill="both", expand=True)
     send_grid.grid_columnconfigure(0, weight=1, uniform="col")
     send_grid.grid_columnconfigure(1, weight=1, uniform="col")
     send_grid.grid_rowconfigure(0, weight=1)
 
-    # Left Card: Files Queue
     files_card = ctk.CTkFrame(send_grid, fg_color=C_CARD, corner_radius=14, border_width=1, border_color=C_BORDER)
     files_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
 
@@ -3763,7 +3880,7 @@ def launch_gui():
 
             info_f = ctk.CTkFrame(row, fg_color="transparent")
             info_f.pack(side="left", padx=10, pady=6, expand=True, fill="x")
-            ctk.CTkLabel(info_f, text=short_path(os.path.basename(p), 24), anchor="w", text_color=C_TEXT, font=("Segoe UI", 11, "bold")).pack(anchor="w")
+            ctk.CTkLabel(info_f, text=short_path(os.path.basename(p), 26), anchor="w", text_color=C_TEXT, font=("Segoe UI", 11, "bold")).pack(anchor="w")
             ctk.CTkLabel(info_f, text=format_size(sz), anchor="w", text_color=C_MUTED, font=("Segoe UI", 10)).pack(anchor="w")
 
             ctk.CTkButton(
@@ -3775,7 +3892,6 @@ def launch_gui():
 
     render_selected_files()
 
-    # Right Card: Nearby Devices + Manual IP
     dev_card = ctk.CTkFrame(send_grid, fg_color=C_CARD, corner_radius=14, border_width=1, border_color=C_BORDER)
     dev_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
 
@@ -3866,7 +3982,7 @@ def launch_gui():
 
                     info_d = ctk.CTkFrame(row, fg_color="transparent")
                     info_d.pack(side="left", padx=10, pady=7, expand=True, fill="x")
-                    ctk.CTkLabel(info_d, text=f"{icon}  {short_path(d['name'], 18)}", anchor="w", text_color=C_TEXT, font=("Segoe UI", 11, "bold")).pack(anchor="w")
+                    ctk.CTkLabel(info_d, text=f"{icon}  {short_path(d['name'], 22)}", anchor="w", text_color=C_TEXT, font=("Segoe UI", 11, "bold")).pack(anchor="w")
                     ctk.CTkLabel(info_d, text=sub, anchor="w", text_color=C_MUTED, font=("Segoe UI", 10)).pack(anchor="w")
 
                     if d["type"] == "pc":
@@ -3886,7 +4002,7 @@ def launch_gui():
 
         root.after(1500, refresh_devices_list)
 
-    # ================= AUTO-HIDING TRANSFER DRAWER (PER-FILE ✕ CANCEL) =================
+    # ================= AUTO-HIDING TRANSFER DRAWER =================
     transfer_drawer = ctk.CTkFrame(workspace, fg_color=C_CARD, corner_radius=14, border_width=1, border_color=C_BORDER)
 
     td_head = ctk.CTkFrame(transfer_drawer, fg_color="transparent")
@@ -3925,7 +4041,7 @@ def launch_gui():
     td_overall_bar.set(0)
     td_overall_bar.pack(fill="x", padx=16, pady=(0, 8))
 
-    td_files_scroll = ctk.CTkScrollableFrame(transfer_drawer, height=120, fg_color=C_SIDEBAR, corner_radius=10)
+    td_files_scroll = ctk.CTkScrollableFrame(transfer_drawer, height=115, fg_color=C_SIDEBAR, corner_radius=10)
     td_files_scroll.pack(fill="x", padx=14, pady=(0, 12))
 
     def _start_transfer_ui(transfer_id, title, files_list, cancel_all_fn, cancel_file_fn=None):
@@ -3964,7 +4080,7 @@ def launch_gui():
                 top_r = ctk.CTkFrame(left_col, fg_color="transparent")
                 top_r.pack(fill="x")
 
-                name_l = ctk.CTkLabel(top_r, text=short_path(f["name"], 42), anchor="w", text_color=C_TEXT, font=("Segoe UI", 11, "bold"))
+                name_l = ctk.CTkLabel(top_r, text=short_path(f["name"], 44), anchor="w", text_color=C_TEXT, font=("Segoe UI", 11, "bold"))
                 name_l.pack(side="left", expand=True, fill="x")
 
                 st_l = ctk.CTkLabel(top_r, text=f.get("status", "Queued"), anchor="e", text_color=C_MUTED, font=("Segoe UI", 10))
@@ -3974,7 +4090,6 @@ def launch_gui():
                 f_bar.set(0)
                 f_bar.pack(fill="x", pady=(4, 0))
 
-                # Crisp minimalist ✕ button per file (cancels ONLY this file)
                 x_btn = ctk.CTkButton(
                     row, text="✕", width=28, height=28, corner_radius=7,
                     fg_color="transparent", hover_color=C_RED_HOV, text_color="#cbd5e1",
@@ -3985,8 +4100,9 @@ def launch_gui():
 
                 active_transfer["rows"][fkey] = {"name": name_l, "status": st_l, "bar": f_bar, "x_btn": x_btn}
 
+            # Pack BEFORE content_area so bottom drawer always reserves its space cleanly
             if not transfer_drawer.winfo_ismapped():
-                transfer_drawer.pack(side="bottom", fill="x", padx=24, pady=(0, 16))
+                transfer_drawer.pack(side="bottom", fill="x", padx=24, pady=(0, 14), before=content_area)
 
         root.after(0, _apply)
 
@@ -4047,7 +4163,7 @@ def launch_gui():
     transfer_ui_hooks["start"] = _start_transfer_ui
     transfer_ui_hooks["update"] = _update_transfer_ui
 
-    # ================= SLEEK INCOMING APPROVAL DIALOG (WITH PER-FILE ✕ SKIP) =================
+    # ================= INCOMING APPROVAL DIALOG (BOTTOM-ANCHORED + BRANDED) =================
     def show_approval_dialog(session_id, device_name, files, total_bytes):
         def _open_modal():
             root.deiconify()
@@ -4057,87 +4173,20 @@ def launch_gui():
 
             modal = ctk.CTkToplevel(root, fg_color=C_BG)
             modal.title("Incoming File Share")
-            modal.geometry("480x400")
-            modal.resizable(False, False)
+            modal.geometry("500x460")
+            modal.minsize(460, 420)
             modal.attributes("-topmost", True)
             modal.grab_set()
-            apply_dark_titlebar(modal)
+            apply_window_branding(modal)
 
             chosen_dir = [UPLOAD_DIR]
             skipped_names = set()
-
-            ctk.CTkLabel(modal, text="Incoming Transfer", text_color=C_TEXT, font=("Segoe UI", 19, "bold")).pack(pady=(16, 2))
-            sub_lbl = ctk.CTkLabel(
-                modal,
-                text=f"{device_name}  •  {len(files)} file(s) ({format_size(total_bytes)})",
-                text_color=C_SKY,
-                font=("Segoe UI", 12, "bold"),
-            )
-            sub_lbl.pack(pady=(0, 8))
-
-            preview_scroll = ctk.CTkScrollableFrame(modal, height=150, fg_color=C_SIDEBAR, corner_radius=12, border_width=1, border_color=C_BORDER)
-            preview_scroll.pack(fill="x", padx=20, pady=4)
-
-            def render_preview():
-                for c in preview_scroll.winfo_children():
-                    c.destroy()
-                kept = [f for f in files if f["name"] not in skipped_names]
-                sub_lbl.configure(text=f"{device_name}  •  {len(kept)}/{len(files)} file(s) ({format_size(sum(f['size'] for f in kept))})")
-                for f in files:
-                    is_skip = f["name"] in skipped_names
-                    row = ctk.CTkFrame(preview_scroll, fg_color=C_CARD, corner_radius=8)
-                    row.pack(fill="x", pady=2, padx=2)
-                    ctk.CTkLabel(
-                        row,
-                        text=f"{short_path(f['name'], 34)}  ({format_size(f['size'])})",
-                        anchor="w",
-                        text_color=C_DIM if is_skip else C_TEXT,
-                        font=("Segoe UI", 11),
-                    ).pack(side="left", padx=10, pady=6, expand=True, fill="x")
-
-                    if is_skip:
-                        ctk.CTkButton(
-                            row, text="Undo", width=48, height=24, corner_radius=6,
-                            fg_color=C_CARD_ALT, hover_color=C_HOVER, text_color=C_SKY, font=("Segoe UI", 10),
-                            command=lambda n=f["name"]: (skipped_names.discard(n), render_preview()),
-                        ).pack(side="right", padx=6)
-                    else:
-                        ctk.CTkButton(
-                            row, text="✕", width=26, height=26, corner_radius=6,
-                            fg_color="transparent", hover_color=C_RED_HOV, text_color="#cbd5e1", font=("Segoe UI", 11),
-                            command=lambda n=f["name"]: (skipped_names.add(n), render_preview()),
-                        ).pack(side="right", padx=6)
-
-            render_preview()
-
-            save_row = ctk.CTkFrame(modal, fg_color=C_CARD, corner_radius=10, border_width=1, border_color=C_BORDER)
-            save_row.pack(fill="x", padx=20, pady=(10, 6))
-
-            save_lbl = ctk.CTkLabel(
-                save_row, text=f"Save to:  {short_path(chosen_dir[0], 34)}", anchor="w",
-                text_color=C_MUTED, font=("Segoe UI", 11)
-            )
-            save_lbl.pack(side="left", padx=12, pady=8, expand=True, fill="x")
-
-            def pick_incoming_folder():
-                modal.attributes("-topmost", False)
-                picked = filedialog.askdirectory(parent=modal, initialdir=chosen_dir[0], title="Save Incoming Files To")
-                modal.attributes("-topmost", True)
-                modal.lift()
-                if picked:
-                    chosen_dir[0] = picked
-                    save_lbl.configure(text=f"Save to:  {short_path(picked, 34)}", text_color=C_GREEN)
-
-            ctk.CTkButton(
-                save_row, text="Change", width=72, height=28, corner_radius=7,
-                fg_color=C_CARD_ALT, hover_color=C_HOVER, font=("Segoe UI", 11, "bold"),
-                command=pick_incoming_folder
-            ).pack(side="right", padx=8, pady=5)
-
-            action_row = ctk.CTkFrame(modal, fg_color="transparent")
-            action_row.pack(fill="x", padx=20, pady=(10, 14))
+            decided = [False]
 
             def decide(choice):
+                if decided[0]:
+                    return
+                decided[0] = True
                 kept_files = [f for f in files if f["name"] not in skipped_names]
                 if choice == "approved" and not kept_files:
                     choice = "rejected"
@@ -4176,19 +4225,108 @@ def launch_gui():
                         cancel_all_incoming,
                         cancel_file_fn=lambda fname: cancel_incoming_single_file(session_id, fname),
                     )
-                modal.destroy()
+                if modal.winfo_exists():
+                    modal.destroy()
+
+            # 1. Header (top)
+            ctk.CTkLabel(modal, text="Incoming Transfer", text_color=C_TEXT, font=("Segoe UI", 19, "bold")).pack(side="top", pady=(16, 2))
+            sub_lbl = ctk.CTkLabel(
+                modal,
+                text=f"{device_name}  •  {len(files)} file(s) ({format_size(total_bytes)})",
+                text_color=C_SKY,
+                font=("Segoe UI", 12, "bold"),
+            )
+            sub_lbl.pack(side="top", pady=(0, 10))
+
+            # 2. Action buttons (anchored to bottom FIRST so they are NEVER clipped)
+            action_row = ctk.CTkFrame(modal, fg_color="transparent")
+            action_row.pack(side="bottom", fill="x", padx=20, pady=(6, 16))
 
             ctk.CTkButton(
                 action_row, text="Accept", fg_color=C_GREEN, hover_color=C_GREEN_HOV,
-                height=38, corner_radius=10, font=("Segoe UI", 13, "bold"), command=lambda: decide("approved")
+                height=40, corner_radius=10, font=("Segoe UI", 13, "bold"), command=lambda: decide("approved")
             ).pack(side="left", expand=True, fill="x", padx=(0, 6))
 
             ctk.CTkButton(
                 action_row, text="Decline", fg_color="transparent", hover_color=C_RED_HOV,
                 text_color=C_RED, border_width=1, border_color="#4a2330",
-                height=38, corner_radius=10, font=("Segoe UI", 13, "bold"), command=lambda: decide("rejected")
+                height=40, corner_radius=10, font=("Segoe UI", 13, "bold"), command=lambda: decide("rejected")
             ).pack(side="right", expand=True, fill="x", padx=(6, 0))
 
+            # 3. Save destination row (anchored directly above buttons)
+            save_row = ctk.CTkFrame(modal, fg_color=C_CARD, corner_radius=10, border_width=1, border_color=C_BORDER)
+            save_row.pack(side="bottom", fill="x", padx=20, pady=(8, 6))
+
+            save_lbl = ctk.CTkLabel(
+                save_row, text=f"Save to:  {short_path(chosen_dir[0], 36)}", anchor="w",
+                text_color=C_MUTED, font=("Segoe UI", 11)
+            )
+            save_lbl.pack(side="left", padx=12, pady=8, expand=True, fill="x")
+
+            def pick_incoming_folder():
+                modal.attributes("-topmost", False)
+                picked = filedialog.askdirectory(parent=modal, initialdir=chosen_dir[0], title="Save Incoming Files To")
+                modal.attributes("-topmost", True)
+                modal.lift()
+                if picked:
+                    chosen_dir[0] = picked
+                    save_lbl.configure(text=f"Save to:  {short_path(picked, 36)}", text_color=C_GREEN)
+
+            ctk.CTkButton(
+                save_row, text="Change", width=72, height=28, corner_radius=7,
+                fg_color=C_CARD_ALT, hover_color=C_HOVER, font=("Segoe UI", 11, "bold"),
+                command=pick_incoming_folder
+            ).pack(side="right", padx=8, pady=5)
+
+            # 4. Scrollable file list fills remaining middle area
+            preview_scroll = ctk.CTkScrollableFrame(modal, fg_color=C_SIDEBAR, corner_radius=12, border_width=1, border_color=C_BORDER)
+            preview_scroll.pack(side="top", fill="both", expand=True, padx=20, pady=(0, 4))
+
+            def render_preview():
+                for c in preview_scroll.winfo_children():
+                    c.destroy()
+                kept = [f for f in files if f["name"] not in skipped_names]
+                sub_lbl.configure(text=f"{device_name}  •  {len(kept)}/{len(files)} file(s) ({format_size(sum(f['size'] for f in kept))})")
+                for f in files:
+                    is_skip = f["name"] in skipped_names
+                    row = ctk.CTkFrame(preview_scroll, fg_color=C_CARD, corner_radius=8)
+                    row.pack(fill="x", pady=3, padx=2)
+                    ctk.CTkLabel(
+                        row,
+                        text=f"{short_path(f['name'], 36)}  ({format_size(f['size'])})",
+                        anchor="w",
+                        text_color=C_DIM if is_skip else C_TEXT,
+                        font=("Segoe UI", 11),
+                    ).pack(side="left", padx=10, pady=6, expand=True, fill="x")
+
+                    if is_skip:
+                        ctk.CTkButton(
+                            row, text="Undo", width=48, height=24, corner_radius=6,
+                            fg_color=C_CARD_ALT, hover_color=C_HOVER, text_color=C_SKY, font=("Segoe UI", 10),
+                            command=lambda n=f["name"]: (skipped_names.discard(n), render_preview()),
+                        ).pack(side="right", padx=6)
+                    else:
+                        ctk.CTkButton(
+                            row, text="✕", width=26, height=26, corner_radius=6,
+                            fg_color="transparent", hover_color=C_RED_HOV, text_color="#cbd5e1", font=("Segoe UI", 11),
+                            command=lambda n=f["name"]: (skipped_names.add(n), render_preview()),
+                        ).pack(side="right", padx=6)
+
+            render_preview()
+
+            # Auto-close modal if sender cancels before user clicks Accept
+            def watch_sender_cancel():
+                if decided[0] or not modal.winfo_exists():
+                    return
+                with sessions_guard:
+                    st = transfer_sessions.get(session_id, {}).get("status", "cancelled")
+                if st == "cancelled":
+                    decided[0] = True
+                    modal.destroy()
+                    return
+                modal.after(600, watch_sender_cancel)
+
+            modal.after(600, watch_sender_cancel)
             modal.protocol("WM_DELETE_WINDOW", lambda: decide("rejected"))
 
         root.after(0, _open_modal)
