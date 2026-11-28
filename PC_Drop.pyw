@@ -38,6 +38,7 @@ HOST = "0.0.0.0"
 PORT = 8000
 DISCOVERY_PORT = 53318
 CHUNK_SIZE = 16 * 1024 * 1024
+STREAM_BUF = 262144  # 256 KB slices for continuous progress updates
 CONCURRENCY = 6
 ALLOW_ALL_DRIVES = True
 
@@ -66,9 +67,12 @@ C_DIM = "#5c6682"
 _CACHED_ICON_PNG = None
 _CACHED_ICON_ICO = None
 
+# Background-refreshed network cache (keeps netsh completely off the UI thread)
+net_cache_lock = threading.Lock()
+net_cache = {"ip": "127.0.0.1", "network": "Local Wi-Fi"}
+
 
 def get_icon_path():
-    """Finds icon.ico whether running from PyInstaller bundle, EXE folder, or .pyw script."""
     candidates = []
     meipass = getattr(sys, "_MEIPASS", None)
     if meipass:
@@ -83,7 +87,6 @@ def get_icon_path():
 
 
 def get_web_icon_png():
-    """Returns PNG bytes of icon.ico for mobile favicon, header, and Android PWA icon."""
     global _CACHED_ICON_PNG
     if _CACHED_ICON_PNG is not None:
         return _CACHED_ICON_PNG
@@ -140,7 +143,6 @@ def apply_dark_titlebar(window):
 
 
 def apply_window_branding(window):
-    """Applies dark title bar and overrides CustomTkinter's delayed default icon on any window/modal."""
     apply_dark_titlebar(window)
     ico = get_icon_path()
     if ico:
@@ -201,6 +203,16 @@ pushes_guard = threading.Lock()
 nearby_peers = {}
 peers_guard = threading.Lock()
 
+# Thread-safe target state consumed by the 30 FPS GUI loop
+ui_state_lock = threading.Lock()
+ui_pending_state = {
+    "transfer_id": None,
+    "header_text": None,
+    "overall_pct": None,
+    "state": "idle",
+    "file_updates": {},  # key -> (pct, status_text)
+}
+
 transfer_ui_hooks = {}
 approval_prompt_callback = None
 folder_change_listeners = []
@@ -230,7 +242,7 @@ def set_default_save_dir(new_dir):
     return True
 
 
-def get_local_ip():
+def _probe_local_ip():
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("8.8.8.8", 80))
@@ -244,7 +256,7 @@ def get_local_ip():
             return "127.0.0.1"
 
 
-def get_connected_network_name():
+def _probe_network_name(current_ip):
     system = platform.system()
     try:
         if system == "Windows":
@@ -252,28 +264,59 @@ def get_connected_network_name():
                 ["netsh", "wlan", "show", "interfaces"],
                 stderr=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NO_WINDOW,
+                timeout=3,
             ).decode("utf-8", errors="ignore")
             m = re.search(r"^\s*SSID\s*:\s*(.+)$", out, re.MULTILINE)
             if m and m.group(1).strip():
                 return m.group(1).strip()
-            if get_local_ip().startswith("192.168.137."):
+            if current_ip.startswith("192.168.137."):
                 return "Mobile Hotspot"
             return "Local Network"
         elif system == "Darwin":
             out = subprocess.check_output(
                 ["/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport", "-I"],
                 stderr=subprocess.DEVNULL,
+                timeout=3,
             ).decode("utf-8", errors="ignore")
             m = re.search(r"\s*SSID:\s*(.+)$", out, re.MULTILINE)
             if m:
                 return m.group(1).strip()
         elif system == "Linux":
-            out = subprocess.check_output(["iwgetid", "-r"], stderr=subprocess.DEVNULL).decode().strip()
+            out = subprocess.check_output(["iwgetid", "-r"], stderr=subprocess.DEVNULL, timeout=3).decode().strip()
             if out:
                 return out
     except Exception:
         pass
     return "Local Wi-Fi"
+
+
+def start_network_monitor():
+    ip0 = _probe_local_ip()
+    net0 = _probe_network_name(ip0)
+    with net_cache_lock:
+        net_cache["ip"] = ip0
+        net_cache["network"] = net0
+
+    def _loop():
+        while True:
+            time.sleep(5.0)
+            ip = _probe_local_ip()
+            net = _probe_network_name(ip)
+            with net_cache_lock:
+                net_cache["ip"] = ip
+                net_cache["network"] = net
+
+    threading.Thread(target=_loop, daemon=True).start()
+
+
+def get_local_ip():
+    with net_cache_lock:
+        return net_cache["ip"]
+
+
+def get_connected_network_name():
+    with net_cache_lock:
+        return net_cache["network"]
 
 
 def get_available_drives():
@@ -431,6 +474,16 @@ def cleanup_session_partials(session_id):
             cleanup_single_file_partial(target_dir, os.path.basename(f.get("name", "")))
 
 
+def _sess_file_progress_bytes(sess, f_entry):
+    if f_entry["status"] == "Cancelled":
+        return 0
+    if f_entry["status"] == "Done":
+        return f_entry["size"]
+    inflight_map = sess.get("in_flight", {}).get(f_entry["name"], {})
+    inflight_sum = sum(inflight_map.values())
+    return min(f_entry["size"], f_entry["received"] + inflight_sum)
+
+
 def cancel_incoming_single_file(session_id, safe_name):
     with sessions_guard:
         sess = transfer_sessions.get(session_id)
@@ -438,6 +491,7 @@ def cancel_incoming_single_file(session_id, safe_name):
             return
         target_dir = sess.get("dest_dir", UPLOAD_DIR)
         sess.setdefault("cancelled_files", set()).add(safe_name)
+        sess.get("in_flight", {}).pop(safe_name, None)
         for f in sess["files"]:
             if f["name"] == safe_name and f["status"] != "Done":
                 f["status"] = "Cancelled"
@@ -448,7 +502,7 @@ def cancel_incoming_single_file(session_id, safe_name):
         all_finished = all(f["status"] in ("Done", "Cancelled") for f in sess["files"])
         dev = sess["device"]
         tot_active_bytes = sum(f["size"] for f in active_files)
-        tot_rec_bytes = sum(f["received"] for f in active_files)
+        tot_rec_bytes = sum(_sess_file_progress_bytes(sess, f) for f in active_files)
         overall_pct = min(1.0, tot_rec_bytes / tot_active_bytes) if tot_active_bytes > 0 else (1.0 if done_files else 0.0)
         if all_finished and not done_files:
             sess["status"] = "cancelled"
@@ -483,6 +537,12 @@ def cancel_incoming_single_file(session_id, safe_name):
 
 
 def ui_start_transfer(transfer_id, title, files_list, cancel_all_fn, cancel_file_fn=None):
+    with ui_state_lock:
+        ui_pending_state["transfer_id"] = transfer_id
+        ui_pending_state["header_text"] = title
+        ui_pending_state["overall_pct"] = 0.0
+        ui_pending_state["state"] = "active"
+        ui_pending_state["file_updates"] = {}
     fn = transfer_ui_hooks.get("start")
     if callable(fn):
         try:
@@ -492,12 +552,17 @@ def ui_start_transfer(transfer_id, title, files_list, cancel_all_fn, cancel_file
 
 
 def ui_update_transfer(transfer_id, header_text, overall_pct, file_updates=None, state="active"):
-    fn = transfer_ui_hooks.get("update")
-    if callable(fn):
-        try:
-            fn(transfer_id, header_text, overall_pct, file_updates or {}, state)
-        except Exception:
-            pass
+    """Lock-free/low-overhead state update; the desktop 30 FPS loop pulls from this smoothly."""
+    with ui_state_lock:
+        if ui_pending_state["transfer_id"] != transfer_id:
+            return
+        ui_pending_state["header_text"] = header_text
+        if overall_pct is not None:
+            ui_pending_state["overall_pct"] = max(0.0, min(1.0, float(overall_pct)))
+        ui_pending_state["state"] = state
+        if file_updates:
+            for k, v in file_updates.items():
+                ui_pending_state["file_updates"][str(k)] = v
 
 
 def send_pc_notification(title, message):
@@ -807,7 +872,7 @@ def create_phone_push_offer(file_paths, target_client_id=None, target_name="Phon
     return offer_id
 
 
-# ---- NATIVE PC -> PC SENDER ENGINE ----
+# ---- NATIVE PC -> PC SENDER ENGINE (SMOOTH 256KB STREAMING PROGRESS) ----
 def send_files_to_peer_thread(target_ip, target_port, target_name, file_paths, on_finish=None):
     transfer_id = "send_" + str(uuid.uuid4())[:8]
     cancel_ev = threading.Event()
@@ -822,6 +887,7 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, file_paths, o
                 "name": os.path.basename(p),
                 "size": os.path.getsize(p),
                 "sent": 0,
+                "in_flight": {},  # offset -> bytes_sent_so_far
                 "status": "Waiting",
                 "cancel_event": threading.Event(),
             })
@@ -829,21 +895,33 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, file_paths, o
         return
 
     sent_lock = threading.Lock()
-    session_sent = [0]
+    session_sent_completed = [0]
     start_t_ref = [time.time()]
+
+    def item_progress_bytes(it):
+        if it["status"] == "Cancelled":
+            return 0
+        if it["status"] == "Done":
+            return it["size"]
+        return min(it["size"], it["sent"] + sum(it["in_flight"].values()))
 
     def compute_overall():
         active = [i for i in items if i["status"] != "Cancelled"]
         tot = sum(i["size"] for i in active)
-        done = sum(i["sent"] for i in active)
+        done = sum(item_progress_bytes(i) for i in active)
         return (done / tot) if tot > 0 else 0.0
+
+    def total_inflight_bytes():
+        return sum(sum(i["in_flight"].values()) for i in items if i["status"] != "Cancelled")
 
     def cancel_all():
         cancel_ev.set()
-        for i in items:
-            if i["status"] != "Done":
-                i["cancel_event"].set()
-                i["status"] = "Cancelled"
+        with sent_lock:
+            for i in items:
+                if i["status"] != "Done":
+                    i["cancel_event"].set()
+                    i["status"] = "Cancelled"
+                    i["in_flight"].clear()
         sid = session_ref[0]
         if sid:
             def _notify_remote():
@@ -869,6 +947,7 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, file_paths, o
             target_item["cancel_event"].set()
             target_item["status"] = "Cancelled"
             target_item["sent"] = 0
+            target_item["in_flight"].clear()
             all_cancelled = all(i["status"] == "Cancelled" for i in items)
             pct = compute_overall()
 
@@ -926,7 +1005,7 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, file_paths, o
         while status == "pending":
             if cancel_ev.is_set():
                 return
-            time.sleep(0.6)
+            time.sleep(0.5)
             c = http.client.HTTPConnection(target_ip, target_port, timeout=10)
             c.request("GET", "/approval_status?" + urllib.parse.urlencode({"session_id": session_id}))
             r = c.getresponse()
@@ -1012,10 +1091,6 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, file_paths, o
             if cancel_ev.is_set() or item["cancel_event"].is_set():
                 return
             length = end - off
-            with open(item["path"], "rb") as f:
-                f.seek(off)
-                data = f.read(length) if length > 0 else b""
-
             qs = urllib.parse.urlencode({
                 "session_id": session_id,
                 "filename": item["name"],
@@ -1026,17 +1101,53 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, file_paths, o
             for attempt in range(5):
                 if cancel_ev.is_set() or item["cancel_event"].is_set():
                     return
+                c = None
                 try:
                     c = http.client.HTTPConnection(target_ip, target_port, timeout=60)
-                    c.request(
-                        "POST",
-                        "/upload_chunk?" + qs,
-                        body=data,
-                        headers={
-                            "Content-Type": "application/octet-stream",
-                            "Content-Length": str(len(data)),
-                        },
-                    )
+                    c.putrequest("POST", "/upload_chunk?" + qs)
+                    c.putheader("Content-Type", "application/octet-stream")
+                    c.putheader("Content-Length", str(length))
+                    c.endheaders()
+
+                    sent_here = 0
+                    last_push = 0.0
+                    if length > 0:
+                        with open(item["path"], "rb") as f:
+                            f.seek(off)
+                            rem = length
+                            while rem > 0:
+                                if cancel_ev.is_set() or item["cancel_event"].is_set():
+                                    c.close()
+                                    return
+                                buf = f.read(min(STREAM_BUF, rem))
+                                if not buf:
+                                    break
+                                c.send(buf)
+                                rem -= len(buf)
+                                sent_here += len(buf)
+
+                                now = time.time()
+                                if now - last_push >= 0.04:
+                                    last_push = now
+                                    with sent_lock:
+                                        if item["cancel_event"].is_set():
+                                            c.close()
+                                            return
+                                        item["in_flight"][off] = sent_here
+                                        pct = compute_overall()
+                                        f_bytes = item_progress_bytes(item)
+                                        f_pct = f_bytes / item["size"] if item["size"] > 0 else 1.0
+                                        elapsed = max(now - start_t_ref[0], 0.1)
+                                        mbs = ((session_sent_completed[0] + total_inflight_bytes()) / 1048576) / elapsed
+                                        mbps = mbs * 8
+                                    ui_update_transfer(
+                                        transfer_id,
+                                        f"Sending to {target_name} ({int(pct * 100)}% • {mbs:.1f} MB/s / {mbps:.0f} Mbps)",
+                                        pct,
+                                        {item["key"]: (f_pct, f"{format_size(f_bytes)} / {format_size(item['size'])} ({int(f_pct * 100)}%)")},
+                                        state="active",
+                                    )
+
                     r = c.getresponse()
                     r_txt = r.read().decode("utf-8", errors="ignore")
                     c.close()
@@ -1047,6 +1158,7 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, file_paths, o
                             item["cancel_event"].set()
                             item["status"] = "Cancelled"
                             item["sent"] = 0
+                            item["in_flight"].clear()
                             pct = compute_overall()
                         ui_update_transfer(transfer_id, f"Sending to {target_name} ({int(pct * 100)}%)", pct, {item["key"]: (0.0, "Cancelled")}, state="active")
                         return
@@ -1054,33 +1166,44 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, file_paths, o
                         cancel_ev.set()
                         return
                 except Exception:
+                    with sent_lock:
+                        item["in_flight"].pop(off, None)
+                    if c:
+                        try:
+                            c.close()
+                        except Exception:
+                            pass
                     if cancel_ev.is_set() or item["cancel_event"].is_set() or attempt == 4:
                         raise
                     time.sleep(0.5)
 
             if cancel_ev.is_set() or item["cancel_event"].is_set():
+                with sent_lock:
+                    item["in_flight"].pop(off, None)
                 return
 
             should_finalize = False
             with sent_lock:
+                item["in_flight"].pop(off, None)
                 if item["cancel_event"].is_set():
                     return
-                session_sent[0] += length
+                session_sent_completed[0] += length
                 item["sent"] = min(item["size"], item["sent"] + length)
                 remaining_map[item["path"]] -= 1
                 if remaining_map[item["path"]] == 0:
                     should_finalize = True
 
                 elapsed = max(time.time() - start_t_ref[0], 0.1)
-                mbs = (session_sent[0] / 1048576) / elapsed
+                mbs = ((session_sent_completed[0] + total_inflight_bytes()) / 1048576) / elapsed
                 mbps = mbs * 8
                 pct = compute_overall()
-                f_pct = item["sent"] / item["size"] if item["size"] > 0 else 1.0
+                f_bytes = item_progress_bytes(item)
+                f_pct = f_bytes / item["size"] if item["size"] > 0 else 1.0
                 ui_update_transfer(
                     transfer_id,
                     f"Sending to {target_name} ({int(pct * 100)}% • {mbs:.1f} MB/s / {mbps:.0f} Mbps)",
                     pct,
-                    {item["key"]: (f_pct, f"{format_size(item['sent'])} / {format_size(item['size'])} ({int(f_pct * 100)}%)")},
+                    {item["key"]: (f_pct, f"{format_size(f_bytes)} / {format_size(item['size'])} ({int(f_pct * 100)}%)")},
                     state="active",
                 )
 
@@ -1090,6 +1213,7 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, file_paths, o
                     with sent_lock:
                         item["status"] = "Done"
                         item["sent"] = item["size"]
+                        item["in_flight"].clear()
                         pct = compute_overall()
                     ui_update_transfer(
                         transfer_id,
@@ -1115,7 +1239,7 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, file_paths, o
             return
 
         elapsed = max(time.time() - start_t_ref[0], 0.1)
-        avg_mbs = (session_sent[0] / 1048576) / elapsed
+        avg_mbs = (session_sent_completed[0] / 1048576) / elapsed
         done_bytes = sum(i["size"] for i in done_items)
         skipped_n = len(items) - len(done_items)
         extra = f" ({skipped_n} skipped)" if skipped_n else ""
@@ -1197,13 +1321,13 @@ def download_from_peer_thread(target_ip, target_port, remote_path, filename, tot
         with urllib.request.urlopen(req, timeout=30) as resp, open(dest_part, "wb") as out:
             expected = int(resp.headers.get("Content-Length", total_size or 0))
             while not cancel_ev.is_set():
-                buf = resp.read(1048576)
+                buf = resp.read(STREAM_BUF)
                 if not buf:
                     break
                 out.write(buf)
                 got += len(buf)
                 now = time.time()
-                if now - last_ui >= 0.15:
+                if now - last_ui >= 0.04:
                     last_ui = now
                     pct = got / expected if expected > 0 else 0.0
                     elapsed = max(now - start_t, 0.1)
@@ -1456,7 +1580,7 @@ APP_HTML = r"""<!DOCTYPE html>
     .file-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
     .file-meta { color: var(--muted); font-size: 0.74rem; margin-top: 2px; }
     .mini-track { width: 100%; height: 4px; background: rgba(139,149,176,0.18); border-radius: 99px; margin-top: 5px; overflow: hidden; }
-    .mini-fill { height: 100%; width: 0%; background: var(--sky); transition: width 0.15s ease; }
+    .mini-fill { height: 100%; width: 0%; background: var(--sky); will-change: width; }
 
     .row-actions { display: flex; align-items: center; gap: 6px; }
     .x-btn {
@@ -1470,7 +1594,6 @@ APP_HTML = r"""<!DOCTYPE html>
       align-items: center;
       justify-content: center;
       cursor: pointer;
-      transition: background 0.15s, color 0.15s;
     }
     .x-btn:hover { background: rgba(248, 113, 113, 0.16); color: var(--danger); }
     .x-btn svg { width: 15px; height: 15px; }
@@ -1531,7 +1654,7 @@ APP_HTML = r"""<!DOCTYPE html>
     }
     .progress-stats #pct { color: var(--sky); font-weight: 700; }
     .track { width: 100%; height: 6px; background: var(--surface); border-radius: 999px; overflow: hidden; }
-    .fill { height: 100%; width: 0%; background: var(--sky); border-radius: 999px; transition: width 0.15s ease; }
+    .fill { height: 100%; width: 0%; background: var(--sky); border-radius: 999px; will-change: width; }
     .status-note { margin-top: 8px; font-size: 0.76rem; color: var(--muted); text-align: center; }
 
     .toast {
@@ -1678,6 +1801,7 @@ APP_HTML = r"""<!DOCTYPE html>
     const toast = document.getElementById('toast');
 
     let queue = [];
+    let activeBatch = [];
     let isRunning = false;
     let cancelRequested = false;
     let currentSessionId = null;
@@ -1687,7 +1811,8 @@ APP_HTML = r"""<!DOCTYPE html>
     let hideProgressTimer = null;
     let sessionBytesSent = 0;
     let sessionStartTime = 0;
-    const inFlightMap = new Array(CONCURRENCY).fill(0);
+    let lastMediaSessionUpdate = 0;
+    let rafPending = false;
 
     let currentBrowsePath = '__DRIVES__';
     let currentParentPath = null;
@@ -1908,7 +2033,7 @@ APP_HTML = r"""<!DOCTYPE html>
             stopPushStatusPoll();
           }
         } catch (e) {}
-      }, 600);
+      }, 400);
     }
 
     function stopPushStatusPoll() { if (pushPollTimer) { clearInterval(pushPollTimer); pushPollTimer = null; } }
@@ -2053,6 +2178,61 @@ APP_HTML = r"""<!DOCTYPE html>
       });
     }
 
+    // ---- SMOOTH 60FPS IN-PLACE DOM PROGRESS UPDATER ----
+    function itemCurrentBytes(item) {
+      if (item.cancelled || item.status === 'cancelled') return 0;
+      if (item.status === 'done') return item.file.size;
+      let inflight = 0;
+      for (const k in item.inFlight) inflight += item.inFlight[k];
+      return Math.min(item.file.size, item.uploadedBytes + inflight);
+    }
+
+    function scheduleSmoothRender() {
+      if (rafPending) return;
+      rafPending = true;
+      requestAnimationFrame(() => {
+        rafPending = false;
+        if (!activeBatch.length) return;
+
+        let totalBytes = 0;
+        let currentBytes = 0;
+        let totalInFlight = 0;
+
+        for (const item of activeBatch) {
+          const cur = itemCurrentBytes(item);
+          if (!item.cancelled) {
+            totalBytes += item.file.size;
+            currentBytes += cur;
+            for (const k in item.inFlight) totalInFlight += item.inFlight[k];
+          }
+          // Update individual file row IN PLACE (zero DOM rebuild!)
+          const fillEl = document.getElementById('qfill_' + item.id);
+          const metaEl = document.getElementById('qmeta_' + item.id);
+          const badgeEl = document.getElementById('qbadge_' + item.id);
+          const pctF = item.file.size > 0 ? Math.min(100, (cur / item.file.size) * 100) : (item.status === 'done' ? 100 : 0);
+          if (fillEl && !item.cancelled) fillEl.style.width = pctF.toFixed(1) + '%';
+          if (metaEl && !item.cancelled) metaEl.textContent = `${formatBytes(cur)} / ${formatBytes(item.file.size)}`;
+          if (badgeEl && item.status === 'active') badgeEl.textContent = Math.round(pctF) + '%';
+        }
+
+        const pct = totalBytes > 0 ? Math.min(100, (currentBytes / totalBytes) * 100) : 100;
+        const elapsedSec = Math.max((Date.now() - sessionStartTime) / 1000, 0.1);
+        const speedMBs = ((sessionBytesSent + totalInFlight) / 1048576) / elapsedSec;
+        const speedMbps = speedMBs * 8;
+
+        progressFill.style.width = pct.toFixed(2) + '%';
+        pctText.textContent = Math.round(pct) + '%';
+        detailsText.textContent = `${(currentBytes / 1048576).toFixed(1)} / ${(totalBytes / 1048576).toFixed(1)} MB • ${speedMBs.toFixed(1)} MB/s (${speedMbps.toFixed(0)} Mbps)`;
+
+        // Throttle Android MediaSession updates to max once per second
+        const now = Date.now();
+        if (isRunning && now - lastMediaSessionUpdate >= 1000 && 'mediaSession' in navigator && navigator.mediaSession.metadata) {
+          lastMediaSessionUpdate = now;
+          navigator.mediaSession.metadata.title = `Uploading (${Math.round(pct)}% • ${speedMbps.toFixed(0)} Mbps)`;
+        }
+      });
+    }
+
     function refreshUploadBtn() {
       if (isRunning) return;
       const pending = queue.filter(q => q.status === 'queued');
@@ -2075,6 +2255,7 @@ APP_HTML = r"""<!DOCTYPE html>
             status: 'queued',
             cancelled: false,
             uploadedBytes: 0,
+            inFlight: {},
             remainingChunks: 0,
             activeXhrs: new Set()
           });
@@ -2099,11 +2280,13 @@ APP_HTML = r"""<!DOCTYPE html>
       item.cancelled = true;
       item.status = 'cancelled';
       item.uploadedBytes = 0;
+      item.inFlight = {};
       for (const xhr of Array.from(item.activeXhrs)) {
         try { xhr.abort(); } catch (e) {}
       }
       item.activeXhrs.clear();
       renderQueue();
+      scheduleSmoothRender();
 
       if (currentSessionId) {
         try {
@@ -2133,19 +2316,20 @@ APP_HTML = r"""<!DOCTYPE html>
         div.className = 'file-item';
         const isCanc = item.status === 'cancelled';
         const isDone = item.status === 'done';
-        const pct = item.file.size > 0 ? Math.round((item.uploadedBytes / item.file.size) * 100) : (isDone ? 100 : 0);
-        const badgeText = isDone ? 'Done' : (isCanc ? 'Cancelled' : (item.status === 'active' ? `${pct}%` : 'Queued'));
+        const cur = itemCurrentBytes(item);
+        const pct = item.file.size > 0 ? Math.min(100, (cur / item.file.size) * 100) : (isDone ? 100 : 0);
+        const badgeText = isDone ? 'Done' : (isCanc ? 'Cancelled' : (item.status === 'active' ? `${Math.round(pct)}%` : 'Queued'));
         const xBtn = (!isDone && !isCanc)
           ? `<button class="x-btn" title="Cancel this file" onclick="cancelSingleUploadFile('${item.id}')">${X_SVG}</button>`
           : '';
         div.innerHTML = `
           <div class="file-info">
             <span class="file-name" style="${isCanc ? 'text-decoration:line-through;opacity:0.5;' : ''}">${escapeHtml(item.file.name)}</span>
-            <span class="file-meta">${isCanc ? 'Cancelled' : `${formatBytes(item.uploadedBytes)} / ${formatBytes(item.file.size)}`}</span>
-            ${!isCanc ? `<div class="mini-track"><div class="mini-fill" style="width:${pct}%"></div></div>` : ''}
+            <span class="file-meta" id="qmeta_${item.id}">${isCanc ? 'Cancelled' : `${formatBytes(cur)} / ${formatBytes(item.file.size)}`}</span>
+            ${!isCanc ? `<div class="mini-track"><div class="mini-fill" id="qfill_${item.id}" style="width:${pct.toFixed(1)}%"></div></div>` : ''}
           </div>
           <div class="row-actions">
-            <span class="badge ${item.status}">${badgeText}</span>
+            <span class="badge ${item.status}" id="qbadge_${item.id}">${badgeText}</span>
             ${xBtn}
           </div>
         `;
@@ -2158,24 +2342,6 @@ APP_HTML = r"""<!DOCTYPE html>
     ['dragleave', 'drop'].forEach(evt => dropzone.addEventListener(evt, (e) => { e.preventDefault(); dropzone.classList.remove('dragover'); }));
     dropzone.addEventListener('drop', (e) => addFilesToQueue(e.dataTransfer.files));
 
-    function updateProgressForItems(items) {
-      const liveItems = items.filter(q => !q.cancelled);
-      const totalBytes = liveItems.reduce((acc, q) => acc + q.file.size, 0);
-      const completedBytes = liveItems.reduce((acc, q) => acc + q.uploadedBytes, 0);
-      const inFlightTotal = inFlightMap.reduce((a, b) => a + b, 0);
-      const current = Math.min(completedBytes + inFlightTotal, totalBytes);
-      const pct = totalBytes > 0 ? Math.round((current / totalBytes) * 100) : 100;
-      const elapsedSec = Math.max((Date.now() - sessionStartTime) / 1000, 0.1);
-      const speedMBs = ((sessionBytesSent + inFlightTotal) / 1048576) / elapsedSec;
-      const speedMbps = speedMBs * 8;
-      progressFill.style.width = pct + '%';
-      pctText.textContent = pct + '%';
-      detailsText.textContent = `${(current / 1048576).toFixed(1)} / ${(totalBytes / 1048576).toFixed(1)} MB • ${speedMBs.toFixed(1)} MB/s (${speedMbps.toFixed(0)} Mbps)`;
-      if ('mediaSession' in navigator && navigator.mediaSession.metadata && isRunning) {
-        navigator.mediaSession.metadata.title = `Uploading (${pct}% • ${speedMbps.toFixed(0)} Mbps)`;
-      }
-    }
-
     async function cancelActiveUpload() {
       cancelRequested = true;
       triggerImmediateWake();
@@ -2183,6 +2349,7 @@ APP_HTML = r"""<!DOCTYPE html>
         if (item.status !== 'done') {
           item.cancelled = true;
           item.status = 'cancelled';
+          item.inFlight = {};
           for (const xhr of Array.from(item.activeXhrs)) {
             try { xhr.abort(); } catch (e) {}
           }
@@ -2207,7 +2374,7 @@ APP_HTML = r"""<!DOCTYPE html>
       toast.textContent = 'Approval requested on PC — tap Accept on your PC screen.';
       while (true) {
         if (cancelRequested) throw new Error('Transfer cancelled.');
-        await waitInterruptible(700);
+        await waitInterruptible(600);
         if (cancelRequested) throw new Error('Transfer cancelled.');
         try {
           const poll = await fetch('/approval_status?session_id=' + encodeURIComponent(currentSessionId), { cache: 'no-store' });
@@ -2239,7 +2406,7 @@ APP_HTML = r"""<!DOCTYPE html>
       return null;
     }
 
-    function sendChunkWithRetry(sessionId, item, offset, chunkBlob, onWorkerProgress) {
+    function sendChunkWithRetry(sessionId, item, offset, chunkBlob) {
       return new Promise(async (resolve, reject) => {
         while (!cancelRequested && !item.cancelled) {
           try {
@@ -2250,13 +2417,18 @@ APP_HTML = r"""<!DOCTYPE html>
               xhr.open('POST', '/upload_chunk?' + params.toString(), true);
               xhr.setRequestHeader('Content-Type', 'application/octet-stream');
               xhr.timeout = 60000;
-              xhr.upload.onprogress = (e) => { if (e.lengthComputable && !cancelRequested && !item.cancelled) onWorkerProgress(e.loaded); };
+              xhr.upload.onprogress = (e) => {
+                if (e.lengthComputable && !cancelRequested && !item.cancelled) {
+                  item.inFlight[offset] = e.loaded;
+                  scheduleSmoothRender();
+                }
+              };
               xhr.onload = () => {
                 item.activeXhrs.delete(xhr);
                 if (xhr.status === 200) resOk();
                 else if (xhr.status === 410) {
                   if ((xhr.responseText || '').includes('FILE_CANCELLED')) {
-                    item.cancelled = true; item.status = 'cancelled'; item.uploadedBytes = 0;
+                    item.cancelled = true; item.status = 'cancelled'; item.uploadedBytes = 0; item.inFlight = {};
                     for (const ox of Array.from(item.activeXhrs)) { try { ox.abort(); } catch (e) {} }
                     item.activeXhrs.clear();
                     resErr(new Error('FILE_CANCELLED'));
@@ -2274,7 +2446,8 @@ APP_HTML = r"""<!DOCTYPE html>
             });
             toast.style.display = 'none'; resolve(); return;
           } catch (err) {
-            onWorkerProgress(0);
+            delete item.inFlight[offset];
+            scheduleSmoothRender();
             if (cancelRequested || item.cancelled || (err && (err.message === 'FILE_CANCELLED' || err.message === 'SESSION_CANCELLED'))) {
               reject(err); return;
             }
@@ -2313,6 +2486,7 @@ APP_HTML = r"""<!DOCTYPE html>
       isRunning = true;
       cancelRequested = false;
       currentSessionId = null;
+      activeBatch = pendingItems;
       uploadBtn.disabled = true;
       uploadBtn.textContent = 'Waiting for PC Approval...';
       showWebProgress();
@@ -2336,12 +2510,16 @@ APP_HTML = r"""<!DOCTYPE html>
       progressFill.style.background = 'var(--sky)';
       uploadBtn.textContent = 'Uploading...';
 
-      sessionBytesSent = 0; sessionStartTime = Date.now(); inFlightMap.fill(0);
+      sessionBytesSent = 0;
+      sessionStartTime = Date.now();
+      lastMediaSessionUpdate = 0;
+
       const globalChunks = [];
       for (const item of pendingItems) {
         if (cancelRequested) break;
         if (item.cancelled) continue;
         item.status = 'active';
+        item.inFlight = {};
         const file = item.file;
         const serverState = await getVerifiedChunks(sessionId, item);
         if (!serverState || cancelRequested || item.cancelled) continue;
@@ -2366,40 +2544,41 @@ APP_HTML = r"""<!DOCTYPE html>
       }
 
       renderQueue();
-      updateProgressForItems(pendingItems);
+      scheduleSmoothRender();
       statusNote.textContent = `Transferring files simultaneously...`;
 
       let nextIdx = 0;
-      const workers = Array.from({ length: Math.min(CONCURRENCY, globalChunks.length) }, async (_, workerId) => {
+      const workers = Array.from({ length: Math.min(CONCURRENCY, globalChunks.length) }, async () => {
         while (!cancelRequested) {
           const cIdx = nextIdx++;
           if (cIdx >= globalChunks.length) break;
           const { item, file, offset, end } = globalChunks[cIdx];
           if (item.cancelled) continue;
           try {
-            await sendChunkWithRetry(sessionId, item, offset, file.slice(offset, end), (loaded) => {
-              inFlightMap[workerId] = loaded; updateProgressForItems(pendingItems);
-            });
+            await sendChunkWithRetry(sessionId, item, offset, file.slice(offset, end));
           } catch (e) {
-            inFlightMap[workerId] = 0;
+            delete item.inFlight[offset];
             renderQueue();
-            updateProgressForItems(pendingItems);
+            scheduleSmoothRender();
             if (cancelRequested) break;
             continue;
           }
-          if (cancelRequested || item.cancelled) {
-            inFlightMap[workerId] = 0;
-            continue;
-          }
-          inFlightMap[workerId] = 0;
-          item.uploadedBytes += (end - offset);
-          sessionBytesSent += (end - offset);
+          delete item.inFlight[offset];
+          if (cancelRequested || item.cancelled) continue;
+
+          const chunkLen = end - offset;
+          item.uploadedBytes += chunkLen;
+          sessionBytesSent += chunkLen;
           item.remainingChunks -= 1;
           if (item.remainingChunks === 0) {
             const ok = await finalizeFile(sessionId, item);
-            if (ok) { item.uploadedBytes = file.size; item.status = 'done'; }
+            if (ok) {
+              item.uploadedBytes = file.size;
+              item.status = 'done';
+              renderQueue();
+            }
           }
-          renderQueue(); updateProgressForItems(pendingItems);
+          scheduleSmoothRender();
         }
       });
 
@@ -2412,14 +2591,17 @@ APP_HTML = r"""<!DOCTYPE html>
 
       const savedCount = pendingItems.filter(i => i.status === 'done').length;
       if (cancelRequested || savedCount === 0) {
-        for (const item of pendingItems) { if (item.status !== 'done') item.status = 'cancelled'; }
+        for (const item of pendingItems) { if (item.status !== 'done') { item.status = 'cancelled'; item.inFlight = {}; } }
         renderQueue();
         progressWrap.style.display = 'none';
         toast.className = 'toast error';
         toast.textContent = 'Transfer cancelled.';
       } else {
         const cancCount = pendingItems.length - savedCount;
+        renderQueue();
+        progressFill.style.width = '100%';
         progressFill.style.background = 'var(--success)';
+        pctText.textContent = '100%';
         statusNote.textContent = cancCount ? `Saved ${savedCount} file(s), ${cancCount} cancelled.` : 'All files transferred & verified.';
         toast.className = 'toast success';
         toast.textContent = `Saved ${savedCount} file${savedCount !== 1 ? 's' : ''} to PC!`;
@@ -2516,13 +2698,13 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     sent_f = 0
                     with zf.open(zinfo, "w", force_zip64=(f["size"] >= 0xFFFFFFFF)) as zout, open(fpath, "rb") as fin:
                         while not cancel_ev.is_set() and not f["cancel_event"].is_set():
-                            buf = fin.read(1048576)
+                            buf = fin.read(STREAM_BUF)
                             if not buf:
                                 break
                             zout.write(buf)
                             sent_f += len(buf)
                             now = time.time()
-                            if now - last_ui >= 0.15:
+                            if now - last_ui >= 0.04:
                                 last_ui = now
                                 with offer["lock"]:
                                     f["sent"] = min(f["size"], sent_f)
@@ -2652,7 +2834,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                 f.seek(start)
                 remaining = length
                 while remaining > 0 and not cancel_ev.is_set() and not file_cancel_ev.is_set():
-                    buf = f.read(min(1048576, remaining))
+                    buf = f.read(min(STREAM_BUF, remaining))
                     if not buf:
                         break
                     self.wfile.write(buf)
@@ -2661,7 +2843,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     sent += n
 
                     now = time.time()
-                    if now - last_ui >= 0.15:
+                    if now - last_ui >= 0.04:
                         last_ui = now
                         if push_offer and push_file:
                             with push_offer["lock"]:
@@ -3101,6 +3283,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                 sess = transfer_sessions.get(session_id)
                 if sess:
                     sess["status"] = "cancelled"
+                    sess.get("in_flight", {}).clear()
                     f_upd = {
                         os.path.basename(f["name"]): (
                             1.0 if f.get("status") == "Done" else 0.0,
@@ -3145,6 +3328,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     "status": "pending",
                     "device": device_name,
                     "files": tracked_files,
+                    "in_flight": {},  # safe_name -> {offset: bytes_read_so_far}
                     "cancelled_files": set(),
                     "total_bytes": total_bytes,
                     "dest_dir": UPLOAD_DIR,
@@ -3192,77 +3376,121 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
 
             chunk_data = bytearray()
             remaining = content_length
-            while remaining > 0:
-                cur_st, cur_canc = self._session_info(session_id)
-                if cur_st == "cancelled":
-                    self._send_text("SESSION_CANCELLED", status=410)
+            last_push = 0.0
+
+            try:
+                while remaining > 0:
+                    cur_st, cur_canc = self._session_info(session_id)
+                    if cur_st == "cancelled":
+                        self._send_text("SESSION_CANCELLED", status=410)
+                        return
+                    if safe_name in cur_canc:
+                        self._send_text("FILE_CANCELLED", status=410)
+                        return
+
+                    buf = self.rfile.read(min(STREAM_BUF, remaining))
+                    if not buf:
+                        break
+                    chunk_data.extend(buf)
+                    remaining -= len(buf)
+
+                    # Report live in-flight bytes smoothly during the 16 MB read
+                    now = time.time()
+                    if now - last_push >= 0.04:
+                        last_push = now
+                        with sessions_guard:
+                            sess = transfer_sessions.get(session_id)
+                            if sess:
+                                if sess["start_time"] is None:
+                                    sess["start_time"] = now
+                                sess["in_flight"].setdefault(safe_name, {})[offset] = len(chunk_data)
+                                act = [f for f in sess["files"] if f["status"] != "Cancelled"]
+                                f_obj = next((f for f in act if f["name"] == safe_name), None)
+                                f_bytes = _sess_file_progress_bytes(sess, f_obj) if f_obj else len(chunk_data)
+                                tot_rec = sum(_sess_file_progress_bytes(sess, f) for f in act)
+                                tot_all = sum(f["size"] for f in act) or 1
+                                overall_pct = min(1.0, tot_rec / tot_all)
+                                elapsed = max(now - sess["start_time"], 0.1)
+                                speed_mbs = (tot_rec / 1048576) / elapsed
+                                speed_mbps = speed_mbs * 8
+                                dev = sess["device"]
+                            else:
+                                f_bytes, overall_pct, speed_mbs, speed_mbps, dev = len(chunk_data), 0.0, 0.0, 0.0, "Device"
+
+                        f_pct = min(1.0, f_bytes / total) if total > 0 else 1.0
+                        ui_update_transfer(
+                            session_id,
+                            f"Receiving from {dev} ({int(overall_pct * 100)}% • {speed_mbs:.1f} MB/s / {speed_mbps:.0f} Mbps)",
+                            overall_pct,
+                            {safe_name: (f_pct, f"{format_size(f_bytes)} / {format_size(total)} ({int(f_pct * 100)}%)")},
+                            state="active",
+                        )
+
+                if len(chunk_data) != content_length:
+                    self.send_error(400, "Incomplete chunk")
                     return
-                if safe_name in cur_canc:
-                    self._send_text("FILE_CANCELLED", status=410)
-                    return
-                buf = self.rfile.read(min(1048576, remaining))
-                if not buf:
-                    break
-                chunk_data.extend(buf)
-                remaining -= len(buf)
 
-            if len(chunk_data) != content_length:
-                self.send_error(400, "Incomplete chunk")
-                return
+                lock = get_file_lock(file_key)
+                with lock:
+                    cur_st, cur_canc = self._session_info(session_id)
+                    if cur_st == "cancelled":
+                        self._send_text("SESSION_CANCELLED", status=410)
+                        return
+                    if safe_name in cur_canc:
+                        self._send_text("FILE_CANCELLED", status=410)
+                        return
 
-            lock = get_file_lock(file_key)
-            with lock:
-                cur_st, cur_canc = self._session_info(session_id)
-                if cur_st == "cancelled":
-                    self._send_text("SESSION_CANCELLED", status=410)
-                    return
-                if safe_name in cur_canc:
-                    self._send_text("FILE_CANCELLED", status=410)
-                    return
+                    if file_key not in file_start_times:
+                        file_start_times[file_key] = time.time()
 
-                if file_key not in file_start_times:
-                    file_start_times[file_key] = time.time()
+                    mode = "r+b" if os.path.exists(part_path) else "wb"
+                    with open(part_path, mode) as f:
+                        f.seek(offset)
+                        f.write(chunk_data)
 
-                mode = "r+b" if os.path.exists(part_path) else "wb"
-                with open(part_path, mode) as f:
-                    f.seek(offset)
-                    f.write(chunk_data)
+                    meta = load_meta(target_dir, safe_name, total)
+                    meta["chunks"][str(offset)] = len(chunk_data)
+                    if len(meta["chunks"]) % 4 == 0:
+                        save_meta(target_dir, safe_name, meta)
+                    verified_bytes = sum(meta["chunks"].values())
 
-                meta = load_meta(target_dir, safe_name, total)
-                meta["chunks"][str(offset)] = len(chunk_data)
-                if len(meta["chunks"]) % 4 == 0:
-                    save_meta(target_dir, safe_name, meta)
-                verified_bytes = sum(meta["chunks"].values())
+                with sessions_guard:
+                    sess = transfer_sessions.get(session_id)
+                    if sess:
+                        if sess["start_time"] is None:
+                            sess["start_time"] = time.time()
+                        sess["in_flight"].get(safe_name, {}).pop(offset, None)
+                        for f_entry in sess["files"]:
+                            if f_entry["name"] == safe_name and f_entry["status"] != "Cancelled":
+                                f_entry["received"] = verified_bytes
+                                f_entry["status"] = "Receiving"
+                        act = [f for f in sess["files"] if f["status"] != "Cancelled"]
+                        f_obj = next((f for f in act if f["name"] == safe_name), None)
+                        f_bytes = _sess_file_progress_bytes(sess, f_obj) if f_obj else verified_bytes
+                        tot_rec = sum(_sess_file_progress_bytes(sess, f) for f in act)
+                        tot_all = sum(f["size"] for f in act) or 1
+                        overall_pct = min(1.0, tot_rec / tot_all)
+                        elapsed = max(time.time() - sess["start_time"], 0.1)
+                        speed_mbs = (tot_rec / 1048576) / elapsed
+                        speed_mbps = speed_mbs * 8
+                        dev = sess["device"]
+                    else:
+                        f_bytes, overall_pct, speed_mbs, speed_mbps, dev = verified_bytes, 0.0, 0.0, 0.0, "Device"
 
-            with sessions_guard:
-                sess = transfer_sessions.get(session_id)
-                if sess:
-                    if sess["start_time"] is None:
-                        sess["start_time"] = time.time()
-                    for f_entry in sess["files"]:
-                        if f_entry["name"] == safe_name and f_entry["status"] != "Cancelled":
-                            f_entry["received"] = verified_bytes
-                            f_entry["status"] = "Receiving"
-                    act = [f for f in sess["files"] if f["status"] != "Cancelled"]
-                    tot_rec = sum(f["received"] for f in act)
-                    tot_all = sum(f["size"] for f in act) or 1
-                    overall_pct = min(1.0, tot_rec / tot_all)
-                    elapsed = max(time.time() - sess["start_time"], 0.1)
-                    speed_mbs = (tot_rec / 1048576) / elapsed
-                    speed_mbps = speed_mbs * 8
-                    dev = sess["device"]
-                else:
-                    overall_pct, speed_mbs, speed_mbps, dev = 0.0, 0.0, 0.0, "Device"
-
-            f_pct = min(1.0, verified_bytes / total) if total > 0 else 1.0
-            ui_update_transfer(
-                session_id,
-                f"Receiving from {dev} ({int(overall_pct * 100)}% • {speed_mbs:.1f} MB/s / {speed_mbps:.0f} Mbps)",
-                overall_pct,
-                {safe_name: (f_pct, f"{format_size(verified_bytes)} / {format_size(total)} ({int(f_pct * 100)}%)")},
-                state="active",
-            )
-            self._send_text("OK", status=200)
+                f_pct = min(1.0, f_bytes / total) if total > 0 else 1.0
+                ui_update_transfer(
+                    session_id,
+                    f"Receiving from {dev} ({int(overall_pct * 100)}% • {speed_mbs:.1f} MB/s / {speed_mbps:.0f} Mbps)",
+                    overall_pct,
+                    {safe_name: (f_pct, f"{format_size(f_bytes)} / {format_size(total)} ({int(f_pct * 100)}%)")},
+                    state="active",
+                )
+                self._send_text("OK", status=200)
+            finally:
+                with sessions_guard:
+                    sess = transfer_sessions.get(session_id)
+                    if sess:
+                        sess["in_flight"].get(safe_name, {}).pop(offset, None)
 
         elif parsed.path == "/finalize":
             lock = get_file_lock(file_key)
@@ -3306,6 +3534,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                 done_count = 1
                 tot_all = total
                 if sess:
+                    sess["in_flight"].pop(safe_name, None)
                     for f_entry in sess["files"]:
                         if f_entry["name"] == safe_name:
                             f_entry["received"] = total
@@ -3313,7 +3542,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     all_finished = all(f["status"] in ("Done", "Cancelled") for f in sess["files"])
                     act = [f for f in sess["files"] if f["status"] != "Cancelled"]
                     done_count = sum(1 for f in sess["files"] if f["status"] == "Done")
-                    tot_rec = sum(f["received"] for f in act)
+                    tot_rec = sum(_sess_file_progress_bytes(sess, f) for f in act)
                     tot_all = sum(f["size"] for f in act) or total or 1
                     overall_pct = min(1.0, tot_rec / tot_all)
                     elapsed = max(time.time() - (sess["start_time"] or time.time()), 0.1)
@@ -3507,7 +3736,6 @@ def open_push_qr_modal(root, offer_id, file_count):
 
     target_url = f"http://{get_local_ip()}:{PORT}/?push={offer_id}"
 
-    # Anchor bottom action buttons first so they never clip on scaled displays
     btn_r = ctk.CTkFrame(modal, fg_color="transparent")
     btn_r.pack(side="bottom", pady=(8, 18))
 
@@ -3560,6 +3788,7 @@ def launch_gui():
 
     set_windows_app_id()
     os.makedirs(UPLOAD_DIR, exist_ok=True)
+    start_network_monitor()
     start_http_server()
     start_discovery_service()
 
@@ -3591,7 +3820,6 @@ def launch_gui():
     brand_box = ctk.CTkFrame(sidebar, fg_color="transparent")
     brand_box.pack(fill="x", padx=20, pady=(24, 22))
 
-    # Show actual Pd icon in sidebar (falls back cleanly to styled 'Pd' badge)
     ico_path = get_icon_path()
     logo_done = False
     if ico_path and HAS_QR:
@@ -3618,10 +3846,7 @@ def launch_gui():
     nav_frame = ctk.CTkFrame(sidebar, fg_color="transparent")
     nav_frame.pack(fill="x", padx=14)
 
-    current_view = ["receive"]
-
     def switch_view(view_name):
-        current_view[0] = view_name
         if view_name == "receive":
             send_view.pack_forget()
             recv_view.pack(fill="both", expand=True)
@@ -4002,7 +4227,7 @@ def launch_gui():
 
         root.after(1500, refresh_devices_list)
 
-    # ================= AUTO-HIDING TRANSFER DRAWER =================
+    # ================= SMOOTH 30 FPS AUTO-HIDING TRANSFER DRAWER =================
     transfer_drawer = ctk.CTkFrame(workspace, fg_color=C_CARD, corner_radius=14, border_width=1, border_color=C_BORDER)
 
     td_head = ctk.CTkFrame(transfer_drawer, fg_color="transparent")
@@ -4011,11 +4236,30 @@ def launch_gui():
     td_title = ctk.CTkLabel(td_head, text="Transferring...", anchor="w", text_color=C_SKY, font=("Segoe UI", 12, "bold"))
     td_title.pack(side="left", expand=True, fill="x")
 
-    active_transfer = {"id": None, "cancel_all_fn": None, "cancel_file_fn": None, "rows": {}}
+    active_transfer = {
+        "id": None,
+        "cancel_all_fn": None,
+        "cancel_file_fn": None,
+        "rows": {},
+        "disp_overall": 0.0,
+        "last_header": "",
+        "loop_job": None,
+        "finished": False,
+    }
     hide_panel_job = [None]
+
+    def stop_render_loop():
+        job = active_transfer.get("loop_job")
+        if job is not None:
+            try:
+                root.after_cancel(job)
+            except Exception:
+                pass
+            active_transfer["loop_job"] = None
 
     def hide_transfer_drawer():
         hide_panel_job[0] = None
+        stop_render_loop()
         if transfer_drawer.winfo_ismapped():
             transfer_drawer.pack_forget()
         active_transfer["id"] = None
@@ -4044,6 +4288,93 @@ def launch_gui():
     td_files_scroll = ctk.CTkScrollableFrame(transfer_drawer, height=115, fg_color=C_SIDEBAR, corner_radius=10)
     td_files_scroll.pack(fill="x", padx=14, pady=(0, 12))
 
+    def render_transfer_frame():
+        active_transfer["loop_job"] = None
+        tid = active_transfer["id"]
+        if not tid:
+            return
+
+        with ui_state_lock:
+            if ui_pending_state["transfer_id"] != tid:
+                return
+            header_text = ui_pending_state["header_text"]
+            target_overall = ui_pending_state["overall_pct"]
+            state = ui_pending_state["state"]
+            file_snapshot = dict(ui_pending_state["file_updates"])
+
+        # Update header only when text changed
+        if header_text and header_text != active_transfer["last_header"]:
+            active_transfer["last_header"] = header_text
+            td_title.configure(text=header_text)
+
+        # Smoothly interpolate overall progress bar (~30 FPS)
+        if target_overall is not None:
+            cur = active_transfer["disp_overall"]
+            if state in ("done", "cancelled") or abs(target_overall - cur) < 0.002 or target_overall < cur:
+                nxt = target_overall
+            else:
+                nxt = cur + (target_overall - cur) * 0.32
+            if abs(nxt - cur) >= 0.001 or state in ("done", "cancelled"):
+                active_transfer["disp_overall"] = nxt
+                td_overall_bar.set(max(0.0, min(1.0, nxt)))
+
+        # Smoothly interpolate each individual file's bar and text
+        for key, (target_pct, st_txt) in file_snapshot.items():
+            w = active_transfer["rows"].get(key)
+            if not w:
+                continue
+            is_done = st_txt in ("Done", "✔ Done")
+            is_canc = st_txt in ("Cancelled", "Skipped", "Declined", "Failed")
+            if st_txt != w["last_txt"]:
+                w["last_txt"] = st_txt
+                color = C_GREEN if is_done else (C_RED if is_canc else C_SKY)
+                w["status"].configure(text=st_txt, text_color=color)
+            if target_pct is not None:
+                cur_f = w["disp_pct"]
+                if is_done or is_canc or abs(target_pct - cur_f) < 0.002 or target_pct < cur_f:
+                    nxt_f = target_pct
+                else:
+                    nxt_f = cur_f + (target_pct - cur_f) * 0.32
+                if abs(nxt_f - cur_f) >= 0.001 or is_done or is_canc:
+                    w["disp_pct"] = nxt_f
+                    w["bar"].set(max(0.0, min(1.0, nxt_f)))
+            if is_done and not w["sealed"]:
+                w["sealed"] = True
+                w["bar"].configure(progress_color=C_GREEN)
+                if w["x_btn"].winfo_ismapped():
+                    w["x_btn"].pack_forget()
+            elif is_canc and not w["sealed"]:
+                w["sealed"] = True
+                w["name"].configure(text_color=C_DIM)
+                w["bar"].configure(progress_color=C_RED)
+                if w["x_btn"].winfo_ismapped():
+                    w["x_btn"].pack_forget()
+
+        if state == "done" and not active_transfer["finished"]:
+            active_transfer["finished"] = True
+            td_title.configure(text_color=C_GREEN)
+            td_overall_bar.configure(progress_color=C_GREEN)
+            td_overall_bar.set(1.0)
+            td_cancel_all_btn.configure(
+                text="Dismiss", text_color=C_MUTED, border_color=C_BORDER, hover_color=C_HOVER,
+                command=hide_transfer_drawer,
+            )
+            hide_panel_job[0] = root.after(4000, hide_transfer_drawer)
+            return
+        elif state == "cancelled" and not active_transfer["finished"]:
+            active_transfer["finished"] = True
+            td_title.configure(text_color=C_RED)
+            td_overall_bar.configure(progress_color=C_RED)
+            td_cancel_all_btn.configure(
+                text="Dismiss", text_color=C_MUTED, border_color=C_BORDER, hover_color=C_HOVER,
+                command=hide_transfer_drawer,
+            )
+            hide_panel_job[0] = root.after(2500, hide_transfer_drawer)
+            return
+
+        if not active_transfer["finished"]:
+            active_transfer["loop_job"] = root.after(33, render_transfer_frame)
+
     def _start_transfer_ui(transfer_id, title, files_list, cancel_all_fn, cancel_file_fn=None):
         def _apply():
             if hide_panel_job[0] is not None:
@@ -4052,18 +4383,22 @@ def launch_gui():
                 except Exception:
                     pass
                 hide_panel_job[0] = None
+            stop_render_loop()
 
             active_transfer["id"] = transfer_id
             active_transfer["cancel_all_fn"] = cancel_all_fn
             active_transfer["cancel_file_fn"] = cancel_file_fn
             active_transfer["rows"] = {}
+            active_transfer["disp_overall"] = 0.0
+            active_transfer["last_header"] = title
+            active_transfer["finished"] = False
 
             td_title.configure(text=title, text_color=C_SKY)
             td_overall_bar.configure(progress_color=C_SKY)
             td_overall_bar.set(0)
             td_cancel_all_btn.configure(
                 text="Cancel All", text_color=C_RED, border_color="#4a2330", hover_color=C_RED_HOV,
-                command=on_cancel_all_click
+                command=on_cancel_all_click,
             )
 
             for c in td_files_scroll.winfo_children():
@@ -4083,7 +4418,8 @@ def launch_gui():
                 name_l = ctk.CTkLabel(top_r, text=short_path(f["name"], 44), anchor="w", text_color=C_TEXT, font=("Segoe UI", 11, "bold"))
                 name_l.pack(side="left", expand=True, fill="x")
 
-                st_l = ctk.CTkLabel(top_r, text=f.get("status", "Queued"), anchor="e", text_color=C_MUTED, font=("Segoe UI", 10))
+                init_st = f.get("status", "Queued")
+                st_l = ctk.CTkLabel(top_r, text=init_st, anchor="e", text_color=C_MUTED, font=("Segoe UI", 10))
                 st_l.pack(side="right", padx=(8, 0))
 
                 f_bar = ctk.CTkProgressBar(left_col, height=4, fg_color=C_SIDEBAR, progress_color=C_ACCENT)
@@ -4098,72 +4434,26 @@ def launch_gui():
                 )
                 x_btn.pack(side="right", padx=(0, 8))
 
-                active_transfer["rows"][fkey] = {"name": name_l, "status": st_l, "bar": f_bar, "x_btn": x_btn}
+                active_transfer["rows"][fkey] = {
+                    "name": name_l,
+                    "status": st_l,
+                    "bar": f_bar,
+                    "x_btn": x_btn,
+                    "disp_pct": 0.0,
+                    "last_txt": init_st,
+                    "sealed": False,
+                }
 
-            # Pack BEFORE content_area so bottom drawer always reserves its space cleanly
             if not transfer_drawer.winfo_ismapped():
                 transfer_drawer.pack(side="bottom", fill="x", padx=24, pady=(0, 14), before=content_area)
 
-        root.after(0, _apply)
-
-    def _update_transfer_ui(transfer_id, header_text, overall_pct, file_updates, state="active"):
-        def _apply():
-            if active_transfer["id"] != transfer_id:
-                return
-            if hide_panel_job[0] is not None:
-                try:
-                    root.after_cancel(hide_panel_job[0])
-                except Exception:
-                    pass
-                hide_panel_job[0] = None
-
-            td_title.configure(text=header_text)
-            if overall_pct is not None:
-                td_overall_bar.set(max(0.0, min(1.0, float(overall_pct))))
-
-            for key, (f_pct, st_txt) in file_updates.items():
-                widgets = active_transfer["rows"].get(str(key))
-                if widgets:
-                    is_done = st_txt in ("Done", "✔ Done")
-                    is_canc = st_txt in ("Cancelled", "Skipped", "Declined", "Failed")
-                    color = C_GREEN if is_done else (C_RED if is_canc else C_SKY)
-                    widgets["status"].configure(text=st_txt, text_color=color)
-                    if f_pct is not None:
-                        widgets["bar"].set(max(0.0, min(1.0, float(f_pct))))
-                    if is_done:
-                        widgets["bar"].configure(progress_color=C_GREEN)
-                        if widgets["x_btn"].winfo_ismapped():
-                            widgets["x_btn"].pack_forget()
-                    elif is_canc:
-                        widgets["name"].configure(text_color=C_DIM)
-                        widgets["bar"].configure(progress_color=C_RED)
-                        if widgets["x_btn"].winfo_ismapped():
-                            widgets["x_btn"].pack_forget()
-
-            if state == "done":
-                td_title.configure(text_color=C_GREEN)
-                td_overall_bar.configure(progress_color=C_GREEN)
-                td_overall_bar.set(1.0)
-                td_cancel_all_btn.configure(
-                    text="Dismiss", text_color=C_MUTED, border_color=C_BORDER, hover_color=C_HOVER,
-                    command=hide_transfer_drawer
-                )
-                hide_panel_job[0] = root.after(4000, hide_transfer_drawer)
-            elif state == "cancelled":
-                td_title.configure(text_color=C_RED)
-                td_overall_bar.configure(progress_color=C_RED)
-                td_cancel_all_btn.configure(
-                    text="Dismiss", text_color=C_MUTED, border_color=C_BORDER, hover_color=C_HOVER,
-                    command=hide_transfer_drawer
-                )
-                hide_panel_job[0] = root.after(2500, hide_transfer_drawer)
+            active_transfer["loop_job"] = root.after(33, render_transfer_frame)
 
         root.after(0, _apply)
 
     transfer_ui_hooks["start"] = _start_transfer_ui
-    transfer_ui_hooks["update"] = _update_transfer_ui
 
-    # ================= INCOMING APPROVAL DIALOG (BOTTOM-ANCHORED + BRANDED) =================
+    # ================= INCOMING APPROVAL DIALOG =================
     def show_approval_dialog(session_id, device_name, files, total_bytes):
         def _open_modal():
             root.deiconify()
@@ -4206,6 +4496,7 @@ def launch_gui():
                             s = transfer_sessions.get(session_id)
                             if s:
                                 s["status"] = "cancelled"
+                                s.get("in_flight", {}).clear()
                                 f_upd = {
                                     f["name"]: (
                                         1.0 if f["status"] == "Done" else 0.0,
@@ -4228,7 +4519,6 @@ def launch_gui():
                 if modal.winfo_exists():
                     modal.destroy()
 
-            # 1. Header (top)
             ctk.CTkLabel(modal, text="Incoming Transfer", text_color=C_TEXT, font=("Segoe UI", 19, "bold")).pack(side="top", pady=(16, 2))
             sub_lbl = ctk.CTkLabel(
                 modal,
@@ -4238,7 +4528,6 @@ def launch_gui():
             )
             sub_lbl.pack(side="top", pady=(0, 10))
 
-            # 2. Action buttons (anchored to bottom FIRST so they are NEVER clipped)
             action_row = ctk.CTkFrame(modal, fg_color="transparent")
             action_row.pack(side="bottom", fill="x", padx=20, pady=(6, 16))
 
@@ -4253,7 +4542,6 @@ def launch_gui():
                 height=40, corner_radius=10, font=("Segoe UI", 13, "bold"), command=lambda: decide("rejected")
             ).pack(side="right", expand=True, fill="x", padx=(6, 0))
 
-            # 3. Save destination row (anchored directly above buttons)
             save_row = ctk.CTkFrame(modal, fg_color=C_CARD, corner_radius=10, border_width=1, border_color=C_BORDER)
             save_row.pack(side="bottom", fill="x", padx=20, pady=(8, 6))
 
@@ -4278,7 +4566,6 @@ def launch_gui():
                 command=pick_incoming_folder
             ).pack(side="right", padx=8, pady=5)
 
-            # 4. Scrollable file list fills remaining middle area
             preview_scroll = ctk.CTkScrollableFrame(modal, fg_color=C_SIDEBAR, corner_radius=12, border_width=1, border_color=C_BORDER)
             preview_scroll.pack(side="top", fill="both", expand=True, padx=20, pady=(0, 4))
 
@@ -4314,7 +4601,6 @@ def launch_gui():
 
             render_preview()
 
-            # Auto-close modal if sender cancels before user clicks Accept
             def watch_sender_cancel():
                 if decided[0] or not modal.winfo_exists():
                     return
@@ -4324,30 +4610,33 @@ def launch_gui():
                     decided[0] = True
                     modal.destroy()
                     return
-                modal.after(600, watch_sender_cancel)
+                modal.after(500, watch_sender_cancel)
 
-            modal.after(600, watch_sender_cancel)
+            modal.after(500, watch_sender_cancel)
             modal.protocol("WM_DELETE_WINDOW", lambda: decide("rejected"))
 
         root.after(0, _open_modal)
 
     approval_prompt_callback = show_approval_dialog
 
-    last_ip = [get_local_ip()]
+    last_net = [get_local_ip(), get_connected_network_name()]
 
-    def refresh_network():
+    def sync_network_labels():
         cur_ip = get_local_ip()
-        net_name_lbl.configure(text=short_path(get_connected_network_name(), 20))
-        ip_lbl.configure(text=f"{cur_ip}:{PORT}")
-        if cur_ip != last_ip[0]:
-            last_ip[0] = cur_ip
+        cur_net = get_connected_network_name()
+        if cur_net != last_net[1]:
+            last_net[1] = cur_net
+            net_name_lbl.configure(text=short_path(cur_net, 20))
+        if cur_ip != last_net[0]:
+            last_net[0] = cur_ip
             new_url = f"http://{cur_ip}:{PORT}/"
+            ip_lbl.configure(text=f"{cur_ip}:{PORT}")
             url_lbl.configure(text=new_url)
             update_qr(new_url)
-        root.after(5000, refresh_network)
+        root.after(2500, sync_network_labels)
 
     refresh_devices_list()
-    root.after(5000, refresh_network)
+    root.after(2500, sync_network_labels)
     root.mainloop()
 
 
