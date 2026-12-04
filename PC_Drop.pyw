@@ -67,7 +67,7 @@ C_DIM = "#5c6682"
 _CACHED_ICON_PNG = None
 _CACHED_ICON_ICO = None
 
-# Background-refreshed network cache (keeps netsh completely off the UI thread)
+# Background-refreshed network cache (keeps network probes off the UI thread)
 net_cache_lock = threading.Lock()
 net_cache = {"ip": "127.0.0.1", "network": "Local Wi-Fi"}
 
@@ -143,18 +143,38 @@ def apply_dark_titlebar(window):
 
 
 def apply_window_branding(window):
-    apply_dark_titlebar(window)
-    ico = get_icon_path()
-    if ico:
-        def _set_icon():
-            try:
-                if window.winfo_exists():
-                    window.iconbitmap(ico)
-            except Exception:
-                pass
-        _set_icon()
-        window.after(60, _set_icon)
-        window.after(260, _set_icon)
+    if platform.system() == "Windows":
+        apply_dark_titlebar(window)
+        ico = get_icon_path()
+        if ico:
+            def _set_icon():
+                try:
+                    if window.winfo_exists():
+                        window.iconbitmap(ico)
+                except Exception:
+                    pass
+            _set_icon()
+            window.after(60, _set_icon)
+            window.after(260, _set_icon)
+    else:
+        png_bytes = get_web_icon_png()
+        if png_bytes:
+            def _set_unix_icon():
+                try:
+                    if not window.winfo_exists():
+                        return
+                    try:
+                        from PIL import ImageTk
+                        im = Image.open(io.BytesIO(png_bytes)).resize((64, 64), Image.Resampling.LANCZOS)
+                        photo = ImageTk.PhotoImage(im, master=window)
+                    except Exception:
+                        photo = tk.PhotoImage(data=png_bytes, master=window)
+                    window._pc_drop_icon = photo
+                    window.iconphoto(False, photo)
+                except Exception:
+                    pass
+            _set_unix_icon()
+            window.after(260, _set_unix_icon)
 
 
 def load_upload_dir():
@@ -166,7 +186,7 @@ def load_upload_dir():
                 return saved
         except Exception:
             pass
-    if os.path.isdir(r"E:\Movies"):
+    if platform.system() == "Windows" and os.path.isdir(r"E:\Movies"):
         return r"E:\Movies"
     fallback = os.path.join(os.path.expanduser("~"), "Downloads", "PC Drop")
     try:
@@ -282,9 +302,21 @@ def _probe_network_name(current_ip):
             if m:
                 return m.group(1).strip()
         elif system == "Linux":
-            out = subprocess.check_output(["iwgetid", "-r"], stderr=subprocess.DEVNULL, timeout=3).decode().strip()
-            if out:
-                return out
+            if shutil.which("nmcli"):
+                out = subprocess.check_output(
+                    ["nmcli", "-t", "-f", "active,ssid", "dev", "wifi"],
+                    stderr=subprocess.DEVNULL,
+                    timeout=3,
+                ).decode("utf-8", errors="ignore")
+                for line in out.splitlines():
+                    if line.startswith("yes:"):
+                        ssid = line.split(":", 1)[1].strip()
+                        if ssid:
+                            return ssid
+            if shutil.which("iwgetid"):
+                out = subprocess.check_output(["iwgetid", "-r"], stderr=subprocess.DEVNULL, timeout=3).decode().strip()
+                if out:
+                    return out
     except Exception:
         pass
     return "Local Wi-Fi"
@@ -320,16 +352,27 @@ def get_connected_network_name():
 
 
 def get_available_drives():
-    if hasattr(os, "listdrives"):
-        try:
-            drives = sorted(os.listdrives())
-            if drives:
-                return drives
-        except Exception:
-            pass
     if platform.system() == "Windows":
+        if hasattr(os, "listdrives"):
+            try:
+                drives = sorted(os.listdrives())
+                if drives:
+                    return drives
+            except Exception:
+                pass
         return [f"{chr(c)}:\\" for c in range(65, 91) if os.path.exists(f"{chr(c)}:\\")]
-    return ["/"]
+
+    drives = ["/"]
+    user = os.environ.get("USER") or os.path.basename(os.path.expanduser("~"))
+    for base in (f"/media/{user}", f"/run/media/{user}", "/mnt"):
+        if os.path.isdir(base):
+            try:
+                for entry in sorted(os.scandir(base), key=lambda e: e.name.lower()):
+                    if entry.is_dir(follow_symlinks=False) and os.path.ismount(entry.path):
+                        drives.append(entry.path)
+            except OSError:
+                pass
+    return drives
 
 
 def get_quick_locations():
@@ -384,6 +427,8 @@ def parse_device_name(user_agent, client_ip, explicit_name=None):
         return f"Windows Browser ({client_ip})"
     if "Macintosh" in user_agent:
         return f"Mac Browser ({client_ip})"
+    if "Linux" in user_agent:
+        return f"Linux Browser ({client_ip})"
     return f"Device ({client_ip})"
 
 
@@ -552,7 +597,6 @@ def ui_start_transfer(transfer_id, title, files_list, cancel_all_fn, cancel_file
 
 
 def ui_update_transfer(transfer_id, header_text, overall_pct, file_updates=None, state="active"):
-    """Lock-free/low-overhead state update; the desktop 30 FPS loop pulls from this smoothly."""
     with ui_state_lock:
         if ui_pending_state["transfer_id"] != transfer_id:
             return
@@ -567,7 +611,8 @@ def ui_update_transfer(transfer_id, header_text, overall_pct, file_updates=None,
 
 def send_pc_notification(title, message):
     def _notify():
-        if platform.system() == "Windows":
+        system = platform.system()
+        if system == "Windows":
             try:
                 safe_title = title.replace("'", "")
                 safe_msg = message.replace("'", "")
@@ -587,6 +632,22 @@ def send_pc_notification(title, message):
                     creationflags=subprocess.CREATE_NO_WINDOW,
                     timeout=5,
                 )
+            except Exception:
+                pass
+        elif system == "Linux" and shutil.which("notify-send"):
+            try:
+                cmd = ["notify-send", "-a", "PC Drop"]
+                png_bytes = get_web_icon_png()
+                if png_bytes:
+                    cache_dir = os.path.join(os.path.expanduser("~"), ".cache")
+                    os.makedirs(cache_dir, exist_ok=True)
+                    icon_png = os.path.join(cache_dir, "pc_drop_icon.png")
+                    if not os.path.exists(icon_png):
+                        with open(icon_png, "wb") as f:
+                            f.write(png_bytes)
+                    cmd.extend(["-i", icon_png])
+                cmd.extend([title, message])
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
             except Exception:
                 pass
 
@@ -887,7 +948,7 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, file_paths, o
                 "name": os.path.basename(p),
                 "size": os.path.getsize(p),
                 "sent": 0,
-                "in_flight": {},  # offset -> bytes_sent_so_far
+                "in_flight": {},
                 "status": "Waiting",
                 "cancel_event": threading.Event(),
             })
@@ -2178,7 +2239,6 @@ APP_HTML = r"""<!DOCTYPE html>
       });
     }
 
-    // ---- SMOOTH 60FPS IN-PLACE DOM PROGRESS UPDATER ----
     function itemCurrentBytes(item) {
       if (item.cancelled || item.status === 'cancelled') return 0;
       if (item.status === 'done') return item.file.size;
@@ -2205,7 +2265,6 @@ APP_HTML = r"""<!DOCTYPE html>
             currentBytes += cur;
             for (const k in item.inFlight) totalInFlight += item.inFlight[k];
           }
-          // Update individual file row IN PLACE (zero DOM rebuild!)
           const fillEl = document.getElementById('qfill_' + item.id);
           const metaEl = document.getElementById('qmeta_' + item.id);
           const badgeEl = document.getElementById('qbadge_' + item.id);
@@ -2224,7 +2283,6 @@ APP_HTML = r"""<!DOCTYPE html>
         pctText.textContent = Math.round(pct) + '%';
         detailsText.textContent = `${(currentBytes / 1048576).toFixed(1)} / ${(totalBytes / 1048576).toFixed(1)} MB • ${speedMBs.toFixed(1)} MB/s (${speedMbps.toFixed(0)} Mbps)`;
 
-        // Throttle Android MediaSession updates to max once per second
         const now = Date.now();
         if (isRunning && now - lastMediaSessionUpdate >= 1000 && 'mediaSession' in navigator && navigator.mediaSession.metadata) {
           lastMediaSessionUpdate = now;
@@ -3328,7 +3386,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     "status": "pending",
                     "device": device_name,
                     "files": tracked_files,
-                    "in_flight": {},  # safe_name -> {offset: bytes_read_so_far}
+                    "in_flight": {},
                     "cancelled_files": set(),
                     "total_bytes": total_bytes,
                     "dest_dir": UPLOAD_DIR,
@@ -3394,7 +3452,6 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     chunk_data.extend(buf)
                     remaining -= len(buf)
 
-                    # Report live in-flight bytes smoothly during the 16 MB read
                     now = time.time()
                     if now - last_push >= 0.04:
                         last_push = now
@@ -3782,7 +3839,7 @@ def start_http_server():
     raise RuntimeError("Ports 8000–8019 are all in use.")
 
 
-# ---- SLEEK MODERN WINDOWS DESKTOP GUI ----
+# ---- SLEEK MODERN DESKTOP GUI (WINDOWS & LINUX) ----
 def launch_gui():
     global ALLOW_ALL_DRIVES, approval_prompt_callback
 
@@ -3982,10 +4039,12 @@ def launch_gui():
     opt_left = ctk.CTkFrame(opt_card, fg_color="transparent")
     opt_left.pack(side="left", padx=18, pady=12, expand=True, fill="x")
     ctk.CTkLabel(opt_left, text="Allow Browsing All PC Drives", anchor="w", text_color=C_TEXT, font=("Segoe UI", 13, "bold")).pack(anchor="w")
-    ctk.CTkLabel(
-        opt_left, text="Let connected devices browse C:\\, D:\\, E:\\, Desktop & Downloads.",
-        anchor="w", text_color=C_MUTED, font=("Segoe UI", 11)
-    ).pack(anchor="w")
+    drives_desc = (
+        "Let connected devices browse C:\\, D:\\, E:\\, Desktop & Downloads."
+        if platform.system() == "Windows"
+        else "Let connected devices browse /, mounted drives, Desktop & Downloads."
+    )
+    ctk.CTkLabel(opt_left, text=drives_desc, anchor="w", text_color=C_MUTED, font=("Segoe UI", 11)).pack(anchor="w")
 
     browse_var = ctk.BooleanVar(value=ALLOW_ALL_DRIVES)
 
@@ -4302,12 +4361,10 @@ def launch_gui():
             state = ui_pending_state["state"]
             file_snapshot = dict(ui_pending_state["file_updates"])
 
-        # Update header only when text changed
         if header_text and header_text != active_transfer["last_header"]:
             active_transfer["last_header"] = header_text
             td_title.configure(text=header_text)
 
-        # Smoothly interpolate overall progress bar (~30 FPS)
         if target_overall is not None:
             cur = active_transfer["disp_overall"]
             if state in ("done", "cancelled") or abs(target_overall - cur) < 0.002 or target_overall < cur:
@@ -4318,7 +4375,6 @@ def launch_gui():
                 active_transfer["disp_overall"] = nxt
                 td_overall_bar.set(max(0.0, min(1.0, nxt)))
 
-        # Smoothly interpolate each individual file's bar and text
         for key, (target_pct, st_txt) in file_snapshot.items():
             w = active_transfer["rows"].get(key)
             if not w:
