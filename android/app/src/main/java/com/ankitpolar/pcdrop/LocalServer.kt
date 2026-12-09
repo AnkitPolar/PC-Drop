@@ -160,11 +160,11 @@ p{color:#a1a1aa;font-size:.82rem;text-align:center;margin-bottom:16px}
 <div id="list"><p style="margin:8px 0">Loading...</p></div>
 </div><script>
 let picked=[];const fi=document.getElementById('fi'),sb=document.getElementById('sb');
-fi.onchange=()=>{picked=Array.from(fi.files);sb.disabled=!picked.length;sb.textContent=picked.length?`Send ${picked.length} File(s)`:'Select Files to Send';};
+fi.onchange=()=>{picked=Array.from(fi.files);sb.disabled=!picked.length;sb.textContent=picked.length?('Send '+picked.length+' File(s)'):'Select Files to Send';};
 async function sendAll(){
   sb.disabled=true;document.getElementById('bar').style.display='block';
   for(let i=0;i<picked.length;i++){
-    const f=picked[i];document.getElementById('st').textContent=`Sending ${f.name} (${i+1}/${picked.length})...`;
+    const f=picked[i];document.getElementById('st').textContent='Sending '+f.name+' ('+(i+1)+'/'+picked.length+')...';
     await new Promise((res,rej)=>{
       const x=new XMLHttpRequest();x.open('POST','/upload?name='+encodeURIComponent(f.name),true);
       x.setRequestHeader('Content-Type','application/octet-stream');
@@ -173,7 +173,7 @@ async function sendAll(){
     });
   }
   document.getElementById('fill').style.width='100%';
-  document.getElementById('st').textContent=`Sent ${picked.length} file(s) successfully!`;
+  document.getElementById('st').textContent='Sent '+picked.length+' file(s) successfully!';
   picked=[];fi.value='';sb.textContent='Select More Files';sb.disabled=false;
 }
 async function loadShared(){
@@ -181,7 +181,7 @@ async function loadShared(){
     const r=await fetch('/api/files',{cache:'no-store'});const arr=await r.json();
     const el=document.getElementById('list');
     if(!arr.length){el.innerHTML='<p style="margin:6px 0">No files selected on host phone yet.</p>';return;}
-    el.innerHTML=arr.map(f=>`<div class="item"><span class="name">${f.name.replace(/</g,'&lt;')}</span><a class="dl" href="/download?id=${encodeURIComponent(f.id)}" download>Save</a></div>`).join('');
+    el.innerHTML=arr.map(function(f){return '<div class="item"><span class="name">'+f.name.replace(/</g,'&lt;')+'</span><a class="dl" href="/download?id='+encodeURIComponent(f.id)+'" download>Save</a></div>';}).join('');
   }catch(e){}
 }
 loadShared();setInterval(loadShared,3000);
