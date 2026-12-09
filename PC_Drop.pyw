@@ -1,5 +1,6 @@
 import concurrent.futures
 import ctypes
+import ctypes.wintypes
 import http.client
 import io
 import json
@@ -20,12 +21,19 @@ import zipfile
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import tkinter as tk
 from tkinter import filedialog, messagebox
+import queue as pyqueue
 
 try:
     import customtkinter as ctk
     HAS_CTK = True
 except ImportError:
     HAS_CTK = False
+
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+    HAS_TK_DND = True
+except ImportError:
+    HAS_TK_DND = False
 
 try:
     import qrcode
@@ -46,30 +54,85 @@ DEVICE_ID = str(uuid.uuid4())[:8]
 DEVICE_NAME = socket.gethostname()
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".pc_drop_config.json")
 
-# Obsidian Dark Palette
-C_BG = "#11131c"
-C_SIDEBAR = "#161925"
-C_CARD = "#1b1f2e"
-C_CARD_ALT = "#212638"
-C_BORDER = "#2a3047"
-C_HOVER = "#272d42"
+# True Pitch-Black Dark Palette
+C_BG = "#09090b"
+C_SIDEBAR = "#0e0e11"
+C_CARD = "#141418"
+C_CARD_ALT = "#1c1c22"
+C_BORDER = "#24242c"
+C_HOVER = "#27272f"
+C_SCROLL = "#27272f"
+C_SCROLL_HOV = "#3f3f46"
 C_ACCENT = "#6366f1"
 C_ACCENT_HOV = "#4f46e5"
 C_SKY = "#38bdf8"
 C_GREEN = "#10b981"
 C_GREEN_HOV = "#059669"
 C_RED = "#f87171"
-C_RED_HOV = "#3b1f29"
-C_TEXT = "#f1f5f9"
-C_MUTED = "#8b95b0"
-C_DIM = "#5c6682"
+C_RED_HOV = "#2a1419"
+C_TEXT = "#f4f4f5"
+C_MUTED = "#a1a1aa"
+C_DIM = "#71717a"
 
 _CACHED_ICON_PNG = None
 _CACHED_ICON_ICO = None
 
-# Background-refreshed network cache (keeps network probes off the UI thread)
 net_cache_lock = threading.Lock()
 net_cache = {"ip": "127.0.0.1", "network": "Local Wi-Fi"}
+
+
+def sanitize_rel_path(raw_path):
+    """Normalizes a relative path (preserving subfolders) and blocks path traversal."""
+    if not raw_path:
+        return "upload.bin"
+    cleaned = str(raw_path).replace("\\", "/").strip("/")
+    parts = [p for p in cleaned.split("/") if p and p not in (".", "..")]
+    if not parts:
+        return "upload.bin"
+    # Strip Windows drive letters or invalid filename chars from each segment
+    safe_parts = []
+    for seg in parts:
+        seg = re.sub(r'[<>:"|?*\x00-\x1f]', "_", seg).strip()
+        if seg and seg not in (".", ".."):
+            safe_parts.append(seg)
+    return "/".join(safe_parts) if safe_parts else "upload.bin"
+
+
+def rel_to_os_path(base_dir, rel_path):
+    safe_rel = sanitize_rel_path(rel_path)
+    target = os.path.abspath(os.path.join(base_dir, *safe_rel.split("/")))
+    base_abs = os.path.abspath(base_dir)
+    if os.path.commonpath([base_abs, target]) != base_abs:
+        return os.path.join(base_abs, os.path.basename(safe_rel))
+    return target
+
+
+def expand_paths_to_entries(paths):
+    """Expands a list of file and/or folder paths into [{'abs': ..., 'rel': ..., 'size': ...}]."""
+    entries = []
+    seen_rel = set()
+    for p in paths:
+        if not p or not os.path.exists(p):
+            continue
+        p = os.path.abspath(p)
+        if os.path.isfile(p):
+            rel = sanitize_rel_path(os.path.basename(p))
+            if rel not in seen_rel:
+                seen_rel.add(rel)
+                entries.append({"abs": p, "rel": rel, "size": os.path.getsize(p)})
+        elif os.path.isdir(p):
+            root_name = os.path.basename(p.rstrip("\\/")) or "Folder"
+            for dirpath, _, filenames in os.walk(p):
+                for fn in filenames:
+                    full = os.path.join(dirpath, fn)
+                    if not os.path.isfile(full):
+                        continue
+                    sub_rel = os.path.relpath(full, p)
+                    rel = sanitize_rel_path(f"{root_name}/{sub_rel}")
+                    if rel not in seen_rel:
+                        seen_rel.add(rel)
+                        entries.append({"abs": full, "rel": rel, "size": os.path.getsize(full)})
+    return entries
 
 
 def get_icon_path():
@@ -136,8 +199,36 @@ def apply_dark_titlebar(window):
         val = ctypes.c_int(2)
         for attr in (20, 19):
             ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), ctypes.sizeof(val))
-        color = ctypes.c_int(0x001C1311)  # #11131c in 0x00BBGGRR
+        color = ctypes.c_int(0x001C1311)  # #09090b in 0x00BBGGRR
         ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(color), ctypes.sizeof(color))
+    except Exception:
+        pass
+
+
+def apply_dark_titlebar(window):
+    if platform.system() != "Windows":
+        return
+    try:
+        window.update_idletasks()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetParent.argtypes = [ctypes.wintypes.HWND]
+        user32.GetParent.restype = ctypes.wintypes.HWND
+
+        dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        dwmapi.DwmSetWindowAttribute.argtypes = [
+            ctypes.wintypes.HWND,
+            ctypes.wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.wintypes.DWORD,
+        ]
+        dwmapi.DwmSetWindowAttribute.restype = ctypes.c_long
+
+        hwnd = user32.GetParent(window.winfo_id()) or window.winfo_id()
+        dark_flag = ctypes.c_int(1)  # Win32 TRUE
+        for attr in (20, 19):
+            dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(dark_flag), ctypes.sizeof(dark_flag))
+        caption_color = ctypes.c_int(0x000B0909)  # #09090b in 0x00BBGGRR
+        dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_color), ctypes.sizeof(caption_color))
     except Exception:
         pass
 
@@ -145,6 +236,7 @@ def apply_dark_titlebar(window):
 def apply_window_branding(window):
     if platform.system() == "Windows":
         apply_dark_titlebar(window)
+        window.after(150, lambda: window.winfo_exists() and apply_dark_titlebar(window))
         ico = get_icon_path()
         if ico:
             def _set_icon():
@@ -175,6 +267,114 @@ def apply_window_branding(window):
                     pass
             _set_unix_icon()
             window.after(260, _set_unix_icon)
+
+
+def enable_native_windows_drop(window, on_drop_callback):
+    """Crash-safe Win32 WM_DROPFILES hook (strict 64-bit ctypes + queue handoff to Tk main thread)."""
+    if platform.system() != "Windows":
+        return
+    try:
+        window.update_idletasks()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+        user32.GetParent.argtypes = [ctypes.wintypes.HWND]
+        user32.GetParent.restype = ctypes.wintypes.HWND
+
+        hwnd = user32.GetParent(window.winfo_id()) or window.winfo_id()
+        if not hwnd:
+            return
+
+        GWL_WNDPROC = -4
+        WM_DROPFILES = 0x0233
+        WM_NCDESTROY = 0x0082
+        LONG_PTR = ctypes.c_ssize_t
+
+        if ctypes.sizeof(ctypes.c_void_p) == 8:
+            set_wndproc = user32.SetWindowLongPtrW
+        else:
+            set_wndproc = user32.SetWindowLongW
+
+        set_wndproc.argtypes = [ctypes.wintypes.HWND, ctypes.c_int, LONG_PTR]
+        set_wndproc.restype = LONG_PTR
+
+        call_wndproc = user32.CallWindowProcW
+        call_wndproc.argtypes = [LONG_PTR, ctypes.wintypes.HWND, ctypes.wintypes.UINT, ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM]
+        call_wndproc.restype = LONG_PTR
+
+        def_wndproc = user32.DefWindowProcW
+        def_wndproc.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.UINT, ctypes.wintypes.WPARAM, ctypes.wintypes.LPARAM]
+        def_wndproc.restype = LONG_PTR
+
+        shell32.DragAcceptFiles.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.BOOL]
+        shell32.DragAcceptFiles.restype = None
+        shell32.DragQueryFileW.argtypes = [ctypes.c_void_p, ctypes.wintypes.UINT, ctypes.c_wchar_p, ctypes.wintypes.UINT]
+        shell32.DragQueryFileW.restype = ctypes.wintypes.UINT
+        shell32.DragFinish.argtypes = [ctypes.c_void_p]
+        shell32.DragFinish.restype = None
+
+        WNDPROC = ctypes.WINFUNCTYPE(
+            LONG_PTR,
+            ctypes.wintypes.HWND,
+            ctypes.wintypes.UINT,
+            ctypes.wintypes.WPARAM,
+            ctypes.wintypes.LPARAM,
+        )
+
+        drop_q = pyqueue.Queue()
+        old_proc = [0]
+
+        def _wndproc(h, msg, wparam, lparam):
+            if msg == WM_DROPFILES:
+                hdrop = ctypes.c_void_p(wparam)
+                try:
+                    count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                    dropped = []
+                    for i in range(count):
+                        length = shell32.DragQueryFileW(hdrop, i, None, 0)
+                        if length > 0:
+                            buf = ctypes.create_unicode_buffer(length + 1)
+                            shell32.DragQueryFileW(hdrop, i, buf, length + 1)
+                            if buf.value:
+                                dropped.append(buf.value)
+                    if dropped:
+                        drop_q.put(dropped)
+                finally:
+                    shell32.DragFinish(hdrop)
+                return 0
+
+            if msg == WM_NCDESTROY and old_proc[0]:
+                prev = old_proc[0]
+                old_proc[0] = 0
+                set_wndproc(h, GWL_WNDPROC, prev)
+                return call_wndproc(prev, h, msg, wparam, lparam)
+
+            if old_proc[0]:
+                return call_wndproc(old_proc[0], h, msg, wparam, lparam)
+            return def_wndproc(h, msg, wparam, lparam)
+
+        cb = WNDPROC(_wndproc)
+        window._win_drop_cb = cb  # keep alive
+        old_proc[0] = set_wndproc(hwnd, GWL_WNDPROC, ctypes.cast(cb, ctypes.c_void_p).value)
+        shell32.DragAcceptFiles(hwnd, True)
+
+        def _poll_drops():
+            try:
+                while True:
+                    paths = drop_q.get_nowait()
+                    if paths:
+                        on_drop_callback(paths)
+            except pyqueue.Empty:
+                pass
+            try:
+                if window.winfo_exists():
+                    window.after(80, _poll_drops)
+            except Exception:
+                pass
+
+        window.after(80, _poll_drops)
+    except Exception:
+        pass
 
 
 def load_upload_dir():
@@ -220,17 +420,20 @@ web_clients_guard = threading.Lock()
 outgoing_pushes = {}
 pushes_guard = threading.Lock()
 
+# Phone-to-Phone in-memory chunk relay sessions (zero PC disk writes)
+phone_relays = {}
+relays_guard = threading.Lock()
+
 nearby_peers = {}
 peers_guard = threading.Lock()
 
-# Thread-safe target state consumed by the 30 FPS GUI loop
 ui_state_lock = threading.Lock()
 ui_pending_state = {
     "transfer_id": None,
     "header_text": None,
     "overall_pct": None,
     "state": "idle",
-    "file_updates": {},  # key -> (pct, status_text)
+    "file_updates": {},
 }
 
 transfer_ui_hooks = {}
@@ -458,15 +661,15 @@ def get_file_lock(file_key):
         return file_locks[file_key]
 
 
-def get_meta_path(target_dir, safe_name):
-    return os.path.join(target_dir, safe_name + ".meta.json")
+def get_meta_path(target_dir, safe_rel):
+    return rel_to_os_path(target_dir, safe_rel) + ".meta.json"
 
 
-def load_meta(target_dir, safe_name, total):
-    key = os.path.join(target_dir, safe_name)
+def load_meta(target_dir, safe_rel, total):
+    key = rel_to_os_path(target_dir, safe_rel)
     if key in meta_cache and meta_cache[key].get("total") == total:
         return meta_cache[key]
-    meta_path = get_meta_path(target_dir, safe_name)
+    meta_path = get_meta_path(target_dir, safe_rel)
     if os.path.exists(meta_path):
         try:
             with open(meta_path, "r", encoding="utf-8") as f:
@@ -481,23 +684,24 @@ def load_meta(target_dir, safe_name, total):
     return data
 
 
-def save_meta(target_dir, safe_name, meta):
-    key = os.path.join(target_dir, safe_name)
+def save_meta(target_dir, safe_rel, meta):
+    key = rel_to_os_path(target_dir, safe_rel)
     meta_cache[key] = meta
-    meta_path = get_meta_path(target_dir, safe_name)
+    meta_path = get_meta_path(target_dir, safe_rel)
+    os.makedirs(os.path.dirname(meta_path), exist_ok=True)
     tmp_path = meta_path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(meta, f)
     os.replace(tmp_path, meta_path)
 
 
-def cleanup_single_file_partial(target_dir, safe_name):
-    if not safe_name:
+def cleanup_single_file_partial(target_dir, safe_rel):
+    if not safe_rel:
         return
-    file_key = os.path.join(target_dir, safe_name)
+    file_key = rel_to_os_path(target_dir, safe_rel)
     lock = get_file_lock(file_key)
     with lock:
-        for p in (os.path.join(target_dir, safe_name + ".part"), get_meta_path(target_dir, safe_name)):
+        for p in (file_key + ".part", file_key + ".meta.json"):
             try:
                 if os.path.exists(p):
                     os.remove(p)
@@ -516,7 +720,7 @@ def cleanup_session_partials(session_id):
         files = list(sess.get("files", []))
     for f in files:
         if f.get("status") != "Done":
-            cleanup_single_file_partial(target_dir, os.path.basename(f.get("name", "")))
+            cleanup_single_file_partial(target_dir, sanitize_rel_path(f.get("name", "")))
 
 
 def _sess_file_progress_bytes(sess, f_entry):
@@ -529,16 +733,17 @@ def _sess_file_progress_bytes(sess, f_entry):
     return min(f_entry["size"], f_entry["received"] + inflight_sum)
 
 
-def cancel_incoming_single_file(session_id, safe_name):
+def cancel_incoming_single_file(session_id, raw_rel_name):
+    safe_rel = sanitize_rel_path(raw_rel_name)
     with sessions_guard:
         sess = transfer_sessions.get(session_id)
         if not sess:
             return
         target_dir = sess.get("dest_dir", UPLOAD_DIR)
-        sess.setdefault("cancelled_files", set()).add(safe_name)
-        sess.get("in_flight", {}).pop(safe_name, None)
+        sess.setdefault("cancelled_files", set()).add(safe_rel)
+        sess.get("in_flight", {}).pop(safe_rel, None)
         for f in sess["files"]:
-            if f["name"] == safe_name and f["status"] != "Done":
+            if f["name"] == safe_rel and f["status"] != "Done":
                 f["status"] = "Cancelled"
                 f["received"] = 0
 
@@ -552,7 +757,7 @@ def cancel_incoming_single_file(session_id, safe_name):
         if all_finished and not done_files:
             sess["status"] = "cancelled"
 
-    cleanup_single_file_partial(target_dir, safe_name)
+    cleanup_single_file_partial(target_dir, safe_rel)
 
     if all_finished:
         if done_files:
@@ -560,7 +765,7 @@ def cancel_incoming_single_file(session_id, safe_name):
                 session_id,
                 f"Saved {len(done_files)} file(s) from {dev} ({len(sess['files']) - len(done_files)} cancelled)",
                 1.0,
-                {safe_name: (0.0, "Cancelled")},
+                {safe_rel: (0.0, "Cancelled")},
                 state="done",
             )
         else:
@@ -568,7 +773,7 @@ def cancel_incoming_single_file(session_id, safe_name):
                 session_id,
                 f"Cancelled transfer from {dev}",
                 0.0,
-                {safe_name: (0.0, "Cancelled")},
+                {safe_rel: (0.0, "Cancelled")},
                 state="cancelled",
             )
     else:
@@ -576,7 +781,7 @@ def cancel_incoming_single_file(session_id, safe_name):
             session_id,
             f"Receiving from {dev} ({int(overall_pct * 100)}%)",
             overall_pct,
-            {safe_name: (0.0, "Cancelled")},
+            {safe_rel: (0.0, "Cancelled")},
             state="active",
         )
 
@@ -764,7 +969,7 @@ def start_discovery_service():
     threading.Thread(target=_broadcaster, daemon=True).start()
 
 
-def get_active_devices():
+def get_active_devices(exclude_client_id=None):
     now = time.time()
     my_ip = get_local_ip()
     devices = []
@@ -777,6 +982,8 @@ def get_active_devices():
         for cid in stale:
             web_clients.pop(cid, None)
         for info in web_clients.values():
+            if exclude_client_id and info["id"] == exclude_client_id:
+                continue
             if not info.get("is_mobile", True) and info["ip"] in ("127.0.0.1", "::1", my_ip):
                 continue
             devices.append({
@@ -790,7 +997,7 @@ def get_active_devices():
     return devices
 
 
-# ---- PC -> PHONE PUSH ENGINE ----
+# ---- PC -> PHONE PUSH ENGINE (SUPPORTS FILES & WHOLE FOLDERS) ----
 def cancel_push_single_file(offer_id, file_id):
     with pushes_guard:
         offer = outgoing_pushes.get(offer_id)
@@ -850,19 +1057,19 @@ def cancel_push_single_file(offer_id, file_id):
         )
 
 
-def create_phone_push_offer(file_paths, target_client_id=None, target_name="Phone", on_accepted_cb=None):
+def create_phone_push_offer(selected_paths, target_client_id=None, target_name="Phone", on_accepted_cb=None):
+    expanded = expand_paths_to_entries(selected_paths)
     files = []
-    for idx, p in enumerate(file_paths):
-        if os.path.isfile(p):
-            files.append({
-                "id": str(idx),
-                "path": p,
-                "name": os.path.basename(p),
-                "size": os.path.getsize(p),
-                "sent": 0,
-                "status": "Waiting",
-                "cancel_event": threading.Event(),
-            })
+    for idx, item in enumerate(expanded):
+        files.append({
+            "id": str(idx),
+            "path": item["abs"],
+            "name": item["rel"],  # preserves Folder/sub/file.ext for ZIP and display
+            "size": item["size"],
+            "sent": 0,
+            "status": "Waiting",
+            "cancel_event": threading.Event(),
+        })
     if not files:
         return None
 
@@ -933,25 +1140,25 @@ def create_phone_push_offer(file_paths, target_client_id=None, target_name="Phon
     return offer_id
 
 
-# ---- NATIVE PC -> PC SENDER ENGINE (SMOOTH 256KB STREAMING PROGRESS) ----
-def send_files_to_peer_thread(target_ip, target_port, target_name, file_paths, on_finish=None):
+# ---- NATIVE PC -> PC SENDER ENGINE (FILES + WHOLE FOLDERS) ----
+def send_files_to_peer_thread(target_ip, target_port, target_name, selected_paths, on_finish=None):
     transfer_id = "send_" + str(uuid.uuid4())[:8]
     cancel_ev = threading.Event()
     session_ref = [None]
 
+    expanded = expand_paths_to_entries(selected_paths)
     items = []
-    for idx, p in enumerate(file_paths):
-        if os.path.isfile(p):
-            items.append({
-                "key": str(idx),
-                "path": p,
-                "name": os.path.basename(p),
-                "size": os.path.getsize(p),
-                "sent": 0,
-                "in_flight": {},
-                "status": "Waiting",
-                "cancel_event": threading.Event(),
-            })
+    for idx, entry in enumerate(expanded):
+        items.append({
+            "key": str(idx),
+            "path": entry["abs"],
+            "name": entry["rel"],
+            "size": entry["size"],
+            "sent": 0,
+            "in_flight": {},
+            "status": "Waiting",
+            "cancel_event": threading.Event(),
+        })
     if not items:
         return
 
@@ -1142,7 +1349,7 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, file_paths, o
                     ui_update_transfer(transfer_id, f"Sending to {target_name}...", compute_overall(), {item["key"]: (1.0, "Done")}, state="active")
             else:
                 item["status"] = "Sending"
-                remaining_map[item["path"]] = len(f_chunks)
+                remaining_map[item["key"]] = len(f_chunks)
                 global_chunks.extend(f_chunks)
 
         start_t_ref[0] = time.time()
@@ -1250,8 +1457,8 @@ def send_files_to_peer_thread(target_ip, target_port, target_name, file_paths, o
                     return
                 session_sent_completed[0] += length
                 item["sent"] = min(item["size"], item["sent"] + length)
-                remaining_map[item["path"]] -= 1
-                if remaining_map[item["path"]] == 0:
+                remaining_map[item["key"]] -= 1
+                if remaining_map[item["key"]] == 0:
                     should_finalize = True
 
                 elapsed = max(time.time() - start_t_ref[0], 0.1)
@@ -1436,7 +1643,7 @@ def download_from_peer_thread(target_ip, target_port, remote_path, filename, tot
 
 FALLBACK_PD_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192">
   <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#6366f1"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient></defs>
-  <rect width="192" height="192" rx="42" fill="#11131c"/>
+  <rect width="192" height="192" rx="42" fill="#09090b"/>
   <text x="96" y="126" text-anchor="middle" font-family="Segoe UI,Arial,sans-serif" font-size="94" font-weight="800" fill="url(#g)">Pd</text>
 </svg>"""
 
@@ -1446,8 +1653,8 @@ MANIFEST_JSON = """{
   "short_name": "PC Drop",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#11131c",
-  "theme_color": "#11131c",
+  "background_color": "#09090b",
+  "theme_color": "#09090b",
   "icons": [
     {
       "src": "/icon.png",
@@ -1463,25 +1670,27 @@ APP_HTML = r"""<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <meta name="theme-color" content="#11131c">
+  <meta name="theme-color" content="#09090b">
   <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="color-scheme" content="dark">
   <link rel="icon" type="image/png" href="/icon.png">
   <link rel="apple-touch-icon" href="/icon.png">
   <link rel="manifest" href="/manifest.json">
   <title>PC Drop</title>
   <style>
     :root {
-      --bg: #11131c;
-      --card: #181c29;
-      --surface: #1f2436;
-      --border: #2a3047;
+      color-scheme: dark;
+      --bg: #09090b;
+      --card: #121216;
+      --surface: #1a1a20;
+      --border: #26262e;
       --accent: #6366f1;
       --sky: #38bdf8;
       --success: #34d399;
       --warn: #fbbf24;
       --danger: #f87171;
-      --text: #f1f5f9;
-      --muted: #8b95b0;
+      --text: #f4f4f5;
+      --muted: #a1a1aa;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -1533,7 +1742,7 @@ APP_HTML = r"""<!DOCTYPE html>
       padding: 5px;
       border-radius: 14px;
       border: 1px solid var(--border);
-      margin-bottom: 16px;
+      margin-bottom: 14px;
     }
     .tab-btn {
       padding: 10px;
@@ -1551,19 +1760,59 @@ APP_HTML = r"""<!DOCTYPE html>
     .panel { display: none; }
     .panel.active { display: block; }
 
+    .target-section { margin-bottom: 12px; }
+    .target-label { font-size: 0.72rem; font-weight: 700; letter-spacing: 0.04em; color: var(--muted); text-transform: uppercase; margin-bottom: 6px; display: block; }
+    .target-bar { display: flex; flex-wrap: wrap; gap: 6px; }
+    .target-chip {
+      padding: 7px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: all 0.15s ease;
+    }
+    .target-chip.selected {
+      background: rgba(99, 102, 241, 0.22);
+      border-color: var(--accent);
+      color: #c7d2fe;
+    }
+    .target-chip.phone.selected {
+      background: rgba(16, 185, 129, 0.18);
+      border-color: var(--success);
+      color: var(--success);
+    }
+
     .dropzone {
       border: 1.5px dashed var(--border);
       border-radius: 14px;
-      padding: 26px 16px;
+      padding: 22px 16px;
       text-align: center;
       cursor: pointer;
       transition: all 0.2s ease;
       background: var(--bg);
     }
-    .dropzone:hover, .dropzone.dragover { border-color: var(--accent); background: rgba(99, 102, 241, 0.08); }
-    .dropzone svg { width: 38px; height: 38px; color: var(--sky); margin-bottom: 8px; }
+    .dropzone:hover, .dropzone.dragover { border-color: var(--accent); background: rgba(99, 102, 241, 0.1); }
+    .dropzone svg { width: 36px; height: 36px; color: var(--sky); margin-bottom: 8px; }
     .dropzone span { display: block; font-weight: 600; font-size: 0.95rem; }
     .dropzone small { color: var(--muted); font-size: 0.78rem; margin-top: 4px; display: block; }
+    .pick-actions { display: flex; justify-content: center; gap: 8px; margin-top: 12px; }
+    .pick-pill {
+      padding: 7px 13px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .pick-pill:hover { border-color: var(--sky); color: var(--sky); }
 
     .quick-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
     .chip {
@@ -1618,7 +1867,7 @@ APP_HTML = r"""<!DOCTYPE html>
 
     .file-list {
       margin-top: 12px;
-      max-height: 280px;
+      max-height: 260px;
       overflow-y: auto;
       display: flex;
       flex-direction: column;
@@ -1772,28 +2021,38 @@ APP_HTML = r"""<!DOCTYPE html>
         <img class="brand-icon" src="/icon.png" alt="Pd">
         <h1>PC Drop</h1>
       </div>
-      <p>Keep open to send or receive files with PC</p>
+      <p>Send files or folders to PC, iPhone, iPad, or Android</p>
     </div>
 
     <div class="tabs">
-      <button class="tab-btn active" id="tabUpload" onclick="switchTab('upload')">Upload to PC</button>
-      <button class="tab-btn" id="tabDownload" onclick="switchTab('download')">Download from PC</button>
+      <button class="tab-btn active" id="tabUpload" onclick="switchTab('upload')">Send Files / Folder</button>
+      <button class="tab-btn" id="tabDownload" onclick="switchTab('download')">Browse PC</button>
     </div>
 
     <div class="panel active" id="panelUpload">
+      <div class="target-section">
+        <span class="target-label">Send To Device</span>
+        <div class="target-bar" id="targetBar"></div>
+      </div>
+
       <div class="dropzone" id="dropzone" onclick="document.getElementById('fileInput').click()">
         <svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" d="M12 16.5V9.75m0 0l3 3m-3-3l-3 3M6.75 19.5a4.5 4.5 0 01-1.41-8.775 5.25 5.25 0 0110.233-2.33 3 3 0 013.758 3.848A3.752 3.752 0 0118 19.5H6.75z"/>
         </svg>
-        <span>Tap to choose files</span>
-        <small>Tap ✕ on any file to cancel just that file</small>
+        <span>Drop files or a folder here</span>
+        <small>Preserves folder structure • Tap ✕ to skip any file</small>
+        <div class="pick-actions" onclick="event.stopPropagation()">
+          <button type="button" class="pick-pill" onclick="document.getElementById('fileInput').click()">Choose Files</button>
+          <button type="button" class="pick-pill" onclick="document.getElementById('folderInput').click()">Choose Folder</button>
+        </div>
         <input type="file" id="fileInput" multiple hidden>
+        <input type="file" id="folderInput" webkitdirectory directory multiple hidden>
       </div>
 
       <div class="file-list" id="fileList"></div>
 
       <div class="btn-row">
-        <button class="btn" id="uploadBtn" onclick="startAllInOneGo()" disabled>Select Files to Upload</button>
+        <button class="btn" id="uploadBtn" onclick="startAllInOneGo()" disabled>Select Files to Send</button>
         <button class="btn secondary" id="clearBtn" onclick="clearFinished()" style="display:none;">Clear</button>
       </div>
     </div>
@@ -1824,11 +2083,11 @@ APP_HTML = r"""<!DOCTYPE html>
     <div class="toast" id="toast"></div>
   </div>
 
-  <!-- INCOMING FILES FROM PC MODAL -->
+  <!-- INCOMING FILES MODAL (FROM PC OR ANOTHER PHONE) -->
   <div class="modal-backdrop" id="pushModal">
     <div class="modal-card">
-      <h2>Incoming from PC</h2>
-      <div class="modal-sub" id="pushModalSub">PC wants to send files</div>
+      <h2 id="pushModalTitle">Incoming Files</h2>
+      <div class="modal-sub" id="pushModalSub">Device wants to send files</div>
       <div class="file-list" id="pushFileList"></div>
       <div class="status-note" id="pushStatusNote" style="margin-top:10px;"></div>
       <div class="btn-row" id="pushActionRow">
@@ -1850,6 +2109,7 @@ APP_HTML = r"""<!DOCTYPE html>
     const X_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>`;
 
     const fileInput = document.getElementById('fileInput');
+    const folderInput = document.getElementById('folderInput');
     const dropzone = document.getElementById('dropzone');
     const fileListEl = document.getElementById('fileList');
     const uploadBtn = document.getElementById('uploadBtn');
@@ -1861,11 +2121,16 @@ APP_HTML = r"""<!DOCTYPE html>
     const statusNote = document.getElementById('statusNote');
     const toast = document.getElementById('toast');
 
+    let hostPcName = 'Host PC';
+    let selectedTarget = { id: 'host_pc', name: 'Host PC', type: 'host' };
+    let availableTargets = [];
+
     let queue = [];
     let activeBatch = [];
     let isRunning = false;
     let cancelRequested = false;
     let currentSessionId = null;
+    let currentTransferMode = 'host'; // 'host' or 'relay'
     let wakeUpTrigger = null;
     let bgAudio = null;
     let bgAudioUrl = null;
@@ -1895,8 +2160,61 @@ APP_HTML = r"""<!DOCTYPE html>
     }
 
     fetch('/network_info').then(r => r.json()).then(d => {
-      document.getElementById('netLabel').textContent = `${d.device} • ${d.network}`;
+      hostPcName = d.device || 'Host PC';
+      if (selectedTarget.id === 'host_pc') selectedTarget.name = hostPcName;
+      document.getElementById('netLabel').textContent = `${hostPcName} • ${d.network}`;
+      renderTargetBar();
+      refreshUploadBtn();
     }).catch(() => {});
+
+    function renderTargetBar() {
+      const bar = document.getElementById('targetBar');
+      bar.innerHTML = '';
+      const hostChip = document.createElement('button');
+      hostChip.type = 'button';
+      hostChip.className = 'target-chip' + (selectedTarget.id === 'host_pc' ? ' selected' : '');
+      hostChip.innerHTML = `&#128187; ${escapeHtml(hostPcName)} (PC)`;
+      hostChip.onclick = () => {
+        selectedTarget = { id: 'host_pc', name: hostPcName, type: 'host' };
+        renderTargetBar();
+        refreshUploadBtn();
+      };
+      bar.appendChild(hostChip);
+
+      for (const d of availableTargets) {
+        if (d.type !== 'phone' && d.type !== 'web') continue;
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        const isSel = selectedTarget.id === d.id;
+        chip.className = 'target-chip phone' + (isSel ? ' selected' : '');
+        const icon = d.type === 'phone' ? '&#128241;' : '&#127760;';
+        chip.innerHTML = `${icon} ${escapeHtml(d.name)}`;
+        chip.onclick = () => {
+          selectedTarget = { id: d.id, name: d.name, type: 'relay' };
+          renderTargetBar();
+          refreshUploadBtn();
+        };
+        bar.appendChild(chip);
+      }
+    }
+    renderTargetBar();
+
+    async function refreshTargets() {
+      try {
+        const res = await fetch('/api/devices?exclude=' + encodeURIComponent(webClientId), { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          availableTargets = data.devices || [];
+          if (selectedTarget.id !== 'host_pc' && !availableTargets.some(d => d.id === selectedTarget.id)) {
+            selectedTarget = { id: 'host_pc', name: hostPcName, type: 'host' };
+            refreshUploadBtn();
+          }
+          renderTargetBar();
+        }
+      } catch (e) {}
+    }
+    setInterval(refreshTargets, 2500);
+    setTimeout(refreshTargets, 400);
 
     async function startPhonePresence() {
       try {
@@ -1913,7 +2231,7 @@ APP_HTML = r"""<!DOCTYPE html>
           const r = await fetch('/api/push/info?offer_id=' + encodeURIComponent(urlOffer), { cache: 'no-store' });
           if (r.ok) {
             const offer = await r.json();
-            if (offer && (offer.status === 'pending' || offer.status === 'accepted')) showIncomingPushModal(offer);
+            if (offer && (offer.status === 'pending' || offer.status === 'accepted')) showIncomingPushModal(offer, 'push');
           }
         } catch (e) {}
       }
@@ -1925,13 +2243,15 @@ APP_HTML = r"""<!DOCTYPE html>
             const data = await res.json();
             for (const ev of (data.events || [])) {
               if (ev.action === 'offer') {
-                showIncomingPushModal(ev);
+                showIncomingPushModal(ev, 'push');
+              } else if (ev.action === 'relay_offer') {
+                showIncomingPushModal(ev, 'relay');
               } else if (ev.action === 'cancel_file' && activePushOffer && activePushOffer.offer_id === ev.offer_id) {
                 const tf = (activePushOffer.files || []).find(f => String(f.id) === String(ev.file_id));
                 if (tf) { tf.status = 'Cancelled'; tf.sent = 0; }
                 renderPushFiles(activePushOffer.files, document.getElementById('pushAcceptBtn').disabled);
               } else if (ev.action === 'cancel' && activePushOffer && activePushOffer.offer_id === ev.offer_id) {
-                document.getElementById('pushStatusNote').textContent = 'Cancelled by PC.';
+                document.getElementById('pushStatusNote').textContent = 'Cancelled by sender.';
                 document.getElementById('pushActionRow').style.display = 'none';
                 document.getElementById('pushZipRow').style.display = 'none';
                 document.getElementById('pushCloseRow').style.display = 'flex';
@@ -1950,9 +2270,10 @@ APP_HTML = r"""<!DOCTYPE html>
       if (navigator.sendBeacon) navigator.sendBeacon('/api/client/unregister?client_id=' + encodeURIComponent(webClientId));
     });
 
-    function showIncomingPushModal(offer) {
-      activePushOffer = offer;
+    function showIncomingPushModal(offer, kind) {
+      activePushOffer = Object.assign({}, offer, { kind: kind || 'push' });
       if ('vibrate' in navigator) navigator.vibrate([180, 80, 180]);
+      document.getElementById('pushModalTitle').textContent = kind === 'relay' ? 'Incoming from Phone' : 'Incoming from PC';
       document.getElementById('pushModalSub').textContent =
         `${offer.sender} wants to send ${offer.files.length} file(s) (${formatBytes(offer.total_bytes)})`;
       document.getElementById('pushStatusNote').textContent = 'Tap ✕ on any file you do not want, then Accept.';
@@ -1966,14 +2287,19 @@ APP_HTML = r"""<!DOCTYPE html>
       document.getElementById('pushModal').classList.add('open');
     }
 
+    function pushEndpointPrefix() {
+      return (activePushOffer && activePushOffer.kind === 'relay') ? '/api/relay' : '/api/push';
+    }
+
     async function cancelSinglePushFile(fileId) {
       if (!activePushOffer) return;
       const offerId = activePushOffer.offer_id;
+      const prefix = pushEndpointPrefix();
       const tf = (activePushOffer.files || []).find(f => String(f.id) === String(fileId));
       if (tf && tf.status !== 'Done') { tf.status = 'Cancelled'; tf.sent = 0; }
       renderPushFiles(activePushOffer.files, document.getElementById('pushAcceptBtn').disabled);
       try {
-        await fetch(`/api/push/cancel_file?offer_id=${encodeURIComponent(offerId)}&file_id=${encodeURIComponent(fileId)}`, { method: 'POST' });
+        await fetch(`${prefix}/cancel_file?offer_id=${encodeURIComponent(offerId)}&file_id=${encodeURIComponent(fileId)}`, { method: 'POST' });
       } catch (e) {}
       const remaining = (activePushOffer.files || []).filter(f => f.status !== 'Cancelled');
       if (!remaining.length) {
@@ -1988,13 +2314,14 @@ APP_HTML = r"""<!DOCTYPE html>
     function renderPushFiles(files, accepted) {
       const listEl = document.getElementById('pushFileList');
       listEl.innerHTML = '';
+      const prefix = pushEndpointPrefix();
       for (const f of files) {
         const div = document.createElement('div');
         div.className = 'file-item';
         const isCanc = f.status === 'Cancelled';
         const isDone = f.status === 'Done';
         const pct = f.size > 0 ? Math.round(((f.sent || 0) / f.size) * 100) : (isDone ? 100 : 0);
-        const dlUrl = `/api/push/download?offer_id=${encodeURIComponent(activePushOffer.offer_id)}&file_id=${encodeURIComponent(f.id)}`;
+        const dlUrl = `${prefix}/download?offer_id=${encodeURIComponent(activePushOffer.offer_id)}&file_id=${encodeURIComponent(f.id)}`;
         let rightHtml = '';
         if (isCanc) {
           rightHtml = `<span class="badge cancelled">Cancelled</span>`;
@@ -2020,6 +2347,7 @@ APP_HTML = r"""<!DOCTYPE html>
     async function acceptIncomingPush() {
       if (!activePushOffer) return;
       const offer = activePushOffer;
+      const prefix = pushEndpointPrefix();
       const wanted = (offer.files || []).filter(f => f.status !== 'Cancelled');
       if (!wanted.length) { closePushModal(); return; }
 
@@ -2027,17 +2355,17 @@ APP_HTML = r"""<!DOCTYPE html>
       document.getElementById('pushDeclineBtn').textContent = 'Cancel All';
       document.getElementById('pushStatusNote').textContent = 'Downloading selected files...';
 
-      try { await fetch(`/api/push/respond?offer_id=${encodeURIComponent(offer.offer_id)}&action=accepted`, { method: 'POST' }); } catch (e) {}
+      try { await fetch(`${prefix}/respond?offer_id=${encodeURIComponent(offer.offer_id)}&action=accepted`, { method: 'POST' }); } catch (e) {}
 
       renderPushFiles(offer.files, true);
-      startPushStatusPoll(offer.offer_id);
+      startPushStatusPoll(offer.offer_id, prefix);
 
       wanted.forEach((f, idx) => {
         const trigger = () => {
           if (!activePushOffer || activePushOffer.offer_id !== offer.offer_id || f.status === 'Cancelled') return;
           const a = document.createElement('a');
-          a.href = `/api/push/download?offer_id=${encodeURIComponent(offer.offer_id)}&file_id=${encodeURIComponent(f.id)}`;
-          a.download = f.name;
+          a.href = `${prefix}/download?offer_id=${encodeURIComponent(offer.offer_id)}&file_id=${encodeURIComponent(f.id)}`;
+          a.download = f.name.split('/').pop();
           a.style.display = 'none';
           document.body.appendChild(a);
           a.click();
@@ -2051,15 +2379,16 @@ APP_HTML = r"""<!DOCTYPE html>
     async function downloadPushAsZip() {
       if (!activePushOffer) return;
       const offer = activePushOffer;
+      const prefix = pushEndpointPrefix();
       document.getElementById('pushAcceptBtn').disabled = true;
       document.getElementById('pushDeclineBtn').textContent = 'Cancel All';
       document.getElementById('pushStatusNote').textContent = 'Streaming selected files as 1 ZIP...';
-      try { await fetch(`/api/push/respond?offer_id=${encodeURIComponent(offer.offer_id)}&action=accepted`, { method: 'POST' }); } catch (e) {}
+      try { await fetch(`${prefix}/respond?offer_id=${encodeURIComponent(offer.offer_id)}&action=accepted`, { method: 'POST' }); } catch (e) {}
       renderPushFiles(offer.files, true);
-      startPushStatusPoll(offer.offer_id);
+      startPushStatusPoll(offer.offer_id, prefix);
 
       const a = document.createElement('a');
-      a.href = `/api/push/download_zip?offer_id=${encodeURIComponent(offer.offer_id)}`;
+      a.href = `${prefix}/download_zip?offer_id=${encodeURIComponent(offer.offer_id)}`;
       a.download = `PC_Drop_files.zip`;
       a.style.display = 'none';
       document.body.appendChild(a);
@@ -2070,18 +2399,19 @@ APP_HTML = r"""<!DOCTYPE html>
     async function declineIncomingPush() {
       if (!activePushOffer) { closePushModal(); return; }
       const offerId = activePushOffer.offer_id;
+      const prefix = pushEndpointPrefix();
       const action = document.getElementById('pushAcceptBtn').disabled ? 'cancelled' : 'rejected';
       stopPushStatusPoll();
-      try { await fetch(`/api/push/respond?offer_id=${encodeURIComponent(offerId)}&action=${action}`, { method: 'POST' }); } catch (e) {}
+      try { await fetch(`${prefix}/respond?offer_id=${encodeURIComponent(offerId)}&action=${action}`, { method: 'POST' }); } catch (e) {}
       closePushModal();
     }
 
-    function startPushStatusPoll(offerId) {
+    function startPushStatusPoll(offerId, prefix) {
       stopPushStatusPoll();
       pushPollTimer = setInterval(async () => {
         if (!activePushOffer || activePushOffer.offer_id !== offerId) { stopPushStatusPoll(); return; }
         try {
-          const r = await fetch('/api/push/info?offer_id=' + encodeURIComponent(offerId), { cache: 'no-store' });
+          const r = await fetch(`${prefix}/info?offer_id=` + encodeURIComponent(offerId), { cache: 'no-store' });
           if (!r.ok) return;
           const data = await r.json();
           activePushOffer.files = data.files || activePushOffer.files;
@@ -2207,7 +2537,7 @@ APP_HTML = r"""<!DOCTYPE html>
       if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'none';
     }
 
-    function notifySenderComplete(count) {
+    function notifySenderComplete(count, destLabel) {
       try {
         const ctx = new (window.AudioContext || window.webkitAudioContext)();
         [523.25, 659.25, 783.99].forEach((freq, idx) => {
@@ -2221,7 +2551,7 @@ APP_HTML = r"""<!DOCTYPE html>
       } catch (e) {}
       if ('vibrate' in navigator) navigator.vibrate([200, 100, 200]);
       if ('Notification' in window && Notification.permission === 'granted') {
-        try { new Notification('PC Drop — Upload Complete', { body: `Saved ${count} file${count !== 1 ? 's' : ''} to PC.` }); } catch (e) {}
+        try { new Notification('PC Drop — Transfer Complete', { body: `Sent ${count} file${count !== 1 ? 's' : ''} to ${destLabel}.` }); } catch (e) {}
       }
     }
 
@@ -2286,7 +2616,7 @@ APP_HTML = r"""<!DOCTYPE html>
         const now = Date.now();
         if (isRunning && now - lastMediaSessionUpdate >= 1000 && 'mediaSession' in navigator && navigator.mediaSession.metadata) {
           lastMediaSessionUpdate = now;
-          navigator.mediaSession.metadata.title = `Uploading (${Math.round(pct)}% • ${speedMbps.toFixed(0)} Mbps)`;
+          navigator.mediaSession.metadata.title = `Transferring (${Math.round(pct)}% • ${speedMbps.toFixed(0)} Mbps)`;
         }
       });
     }
@@ -2297,19 +2627,24 @@ APP_HTML = r"""<!DOCTYPE html>
       const totalSize = pending.reduce((acc, q) => acc + q.file.size, 0);
       uploadBtn.disabled = pending.length === 0;
       uploadBtn.onclick = startAllInOneGo;
+      const tgtShort = selectedTarget.name.split(' (')[0];
       uploadBtn.textContent = pending.length
-        ? `Send All ${pending.length} File${pending.length > 1 ? 's' : ''} (${formatBytes(totalSize)})`
-        : 'Select Files to Upload';
+        ? `Send ${pending.length} File${pending.length > 1 ? 's' : ''} (${formatBytes(totalSize)}) to ${tgtShort}`
+        : `Select Files to Send to ${tgtShort}`;
     }
 
-    function addFilesToQueue(fileList) {
-      const incoming = Array.from(fileList);
-      if (!incoming.length) return;
-      for (const f of incoming) {
-        if (!queue.some(item => item.file.name === f.name && item.file.size === f.size && item.status !== 'done' && item.status !== 'cancelled')) {
+    function addFilesToQueue(fileEntries) {
+      // fileEntries: [{ file: File, relPath: string }]
+      if (!fileEntries.length) return;
+      for (const entry of fileEntries) {
+        const f = entry.file;
+        const rel = entry.relPath || f.webkitRelativePath || f.name;
+        if (!queue.some(item => item.relPath === rel && item.file.size === f.size && item.status !== 'done' && item.status !== 'cancelled')) {
           queue.push({
             id: Math.random().toString(36).slice(2),
             file: f,
+            relPath: rel,
+            remoteFileId: null,
             status: 'queued',
             cancelled: false,
             uploadedBytes: 0,
@@ -2322,6 +2657,44 @@ APP_HTML = r"""<!DOCTYPE html>
       toast.style.display = 'none';
       renderQueue();
       refreshUploadBtn();
+    }
+
+    async function extractDroppedItems(dataTransfer) {
+      const results = [];
+      const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
+      const entries = items.map(it => it.webkitGetAsEntry ? it.webkitGetAsEntry() : null).filter(Boolean);
+
+      if (entries.length) {
+        async function walkEntry(entry, prefix) {
+          if (entry.isFile) {
+            await new Promise((resolve) => {
+              entry.file((file) => {
+                results.push({ file, relPath: prefix ? `${prefix}/${file.name}` : file.name });
+                resolve();
+              }, () => resolve());
+            });
+          } else if (entry.isDirectory) {
+            const dirReader = entry.createReader();
+            const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+            let batch;
+            do {
+              batch = await new Promise((resolve) => dirReader.readEntries(resolve, () => resolve([])));
+              for (const child of batch) {
+                await walkEntry(child, nextPrefix);
+              }
+            } while (batch.length > 0);
+          }
+        }
+        for (const ent of entries) {
+          await walkEntry(ent, '');
+        }
+        return results;
+      }
+
+      for (const f of Array.from(dataTransfer.files || [])) {
+        results.push({ file: f, relPath: f.webkitRelativePath || f.name });
+      }
+      return results;
     }
 
     async function cancelSingleUploadFile(itemId) {
@@ -2348,8 +2721,12 @@ APP_HTML = r"""<!DOCTYPE html>
 
       if (currentSessionId) {
         try {
-          const qs = new URLSearchParams({ session_id: currentSessionId, filename: item.file.name });
-          await fetch('/cancel_file?' + qs.toString(), { method: 'POST' });
+          if (currentTransferMode === 'relay' && item.remoteFileId !== null) {
+            await fetch(`/api/relay/cancel_file?offer_id=${encodeURIComponent(currentSessionId)}&file_id=${encodeURIComponent(item.remoteFileId)}`, { method: 'POST' });
+          } else {
+            const qs = new URLSearchParams({ session_id: currentSessionId, filename: item.relPath });
+            await fetch('/cancel_file?' + qs.toString(), { method: 'POST' });
+          }
         } catch (e) {}
       }
 
@@ -2382,7 +2759,7 @@ APP_HTML = r"""<!DOCTYPE html>
           : '';
         div.innerHTML = `
           <div class="file-info">
-            <span class="file-name" style="${isCanc ? 'text-decoration:line-through;opacity:0.5;' : ''}">${escapeHtml(item.file.name)}</span>
+            <span class="file-name" style="${isCanc ? 'text-decoration:line-through;opacity:0.5;' : ''}">${escapeHtml(item.relPath)}</span>
             <span class="file-meta" id="qmeta_${item.id}">${isCanc ? 'Cancelled' : `${formatBytes(cur)} / ${formatBytes(item.file.size)}`}</span>
             ${!isCanc ? `<div class="mini-track"><div class="mini-fill" id="qfill_${item.id}" style="width:${pct.toFixed(1)}%"></div></div>` : ''}
           </div>
@@ -2395,10 +2772,20 @@ APP_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    fileInput.addEventListener('change', (e) => { addFilesToQueue(e.target.files); fileInput.value = ''; });
+    fileInput.addEventListener('change', (e) => {
+      addFilesToQueue(Array.from(e.target.files).map(f => ({ file: f, relPath: f.name })));
+      fileInput.value = '';
+    });
+    folderInput.addEventListener('change', (e) => {
+      addFilesToQueue(Array.from(e.target.files).map(f => ({ file: f, relPath: f.webkitRelativePath || f.name })));
+      folderInput.value = '';
+    });
     ['dragenter', 'dragover'].forEach(evt => dropzone.addEventListener(evt, (e) => { e.preventDefault(); dropzone.classList.add('dragover'); }));
     ['dragleave', 'drop'].forEach(evt => dropzone.addEventListener(evt, (e) => { e.preventDefault(); dropzone.classList.remove('dragover'); }));
-    dropzone.addEventListener('drop', (e) => addFilesToQueue(e.dataTransfer.files));
+    dropzone.addEventListener('drop', async (e) => {
+      const extracted = await extractDroppedItems(e.dataTransfer);
+      addFilesToQueue(extracted);
+    });
 
     async function cancelActiveUpload() {
       cancelRequested = true;
@@ -2416,13 +2803,20 @@ APP_HTML = r"""<!DOCTYPE html>
       }
       if (currentSessionId) {
         const sid = currentSessionId;
+        const mode = currentTransferMode;
         currentSessionId = null;
-        try { await fetch('/cancel_session?session_id=' + encodeURIComponent(sid), { method: 'POST' }); } catch (e) {}
+        try {
+          if (mode === 'relay') {
+            await fetch(`/api/relay/respond?offer_id=${encodeURIComponent(sid)}&action=cancelled`, { method: 'POST' });
+          } else {
+            await fetch('/cancel_session?session_id=' + encodeURIComponent(sid), { method: 'POST' });
+          }
+        } catch (e) {}
       }
     }
 
-    async function requestPcApproval(pendingItems) {
-      const payload = { files: pendingItems.map(q => ({ name: q.file.name, size: q.file.size })), total_bytes: pendingItems.reduce((acc, q) => acc + q.file.size, 0) };
+    async function requestHostApproval(pendingItems) {
+      const payload = { files: pendingItems.map(q => ({ name: q.relPath, size: q.file.size })), total_bytes: pendingItems.reduce((acc, q) => acc + q.file.size, 0) };
       const res = await fetch('/request_upload', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
       const data = await res.json();
       currentSessionId = data.session_id;
@@ -2446,10 +2840,41 @@ APP_HTML = r"""<!DOCTYPE html>
       }
     }
 
+    async function requestPhoneRelayApproval(pendingItems, targetDev) {
+      pendingItems.forEach((it, idx) => { it.remoteFileId = String(idx); });
+      const payload = {
+        target_client_id: targetDev.id,
+        files: pendingItems.map(q => ({ id: q.remoteFileId, name: q.relPath, size: q.file.size })),
+        total_bytes: pendingItems.reduce((acc, q) => acc + q.file.size, 0)
+      };
+      const res = await fetch('/api/relay/offer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      if (!res.ok) throw new Error('Target phone is offline.');
+      const data = await res.json();
+      currentSessionId = data.offer_id;
+
+      toast.className = 'toast warn';
+      toast.textContent = `Waiting for ${targetDev.name} to tap Accept...`;
+      while (true) {
+        if (cancelRequested) throw new Error('Transfer cancelled.');
+        await waitInterruptible(600);
+        if (cancelRequested) throw new Error('Transfer cancelled.');
+        try {
+          const poll = await fetch('/api/relay/info?offer_id=' + encodeURIComponent(currentSessionId), { cache: 'no-store' });
+          if (!poll.ok) throw new Error('Relay session closed.');
+          const st = await poll.json();
+          if (st.status === 'accepted') { toast.style.display = 'none'; return currentSessionId; }
+          if (st.status === 'rejected') throw new Error(`Declined by ${targetDev.name}.`);
+          if (st.status === 'cancelled') throw new Error('Transfer cancelled.');
+        } catch (err) {
+          if (err.message.includes('Declined') || err.message.includes('cancelled') || err.message.includes('closed')) throw err;
+        }
+      }
+    }
+
     async function getVerifiedChunks(sessionId, item) {
       while (!cancelRequested && !item.cancelled) {
         try {
-          const params = new URLSearchParams({ session_id: sessionId, filename: item.file.name, total: item.file.size.toString() });
+          const params = new URLSearchParams({ session_id: sessionId, filename: item.relPath, total: item.file.size.toString() });
           const res = await fetch('/status?' + params.toString(), { cache: 'no-store' });
           if (res.status === 410) {
             const txt = await res.text();
@@ -2471,8 +2896,15 @@ APP_HTML = r"""<!DOCTYPE html>
             await new Promise((resOk, resErr) => {
               const xhr = new XMLHttpRequest();
               item.activeXhrs.add(xhr);
-              const params = new URLSearchParams({ session_id: sessionId, filename: item.file.name, offset: offset.toString(), total: item.file.size.toString() });
-              xhr.open('POST', '/upload_chunk?' + params.toString(), true);
+              let endpoint;
+              if (currentTransferMode === 'relay') {
+                const params = new URLSearchParams({ offer_id: sessionId, file_id: item.remoteFileId, offset: offset.toString() });
+                endpoint = '/api/relay/upload_chunk?' + params.toString();
+              } else {
+                const params = new URLSearchParams({ session_id: sessionId, filename: item.relPath, offset: offset.toString(), total: item.file.size.toString() });
+                endpoint = '/upload_chunk?' + params.toString();
+              }
+              xhr.open('POST', endpoint, true);
               xhr.setRequestHeader('Content-Type', 'application/octet-stream');
               xhr.timeout = 60000;
               xhr.upload.onprogress = (e) => {
@@ -2519,9 +2951,15 @@ APP_HTML = r"""<!DOCTYPE html>
     }
 
     async function finalizeFile(sessionId, item) {
+      if (currentTransferMode === 'relay') {
+        try {
+          const res = await fetch(`/api/relay/finalize?offer_id=${encodeURIComponent(sessionId)}&file_id=${encodeURIComponent(item.remoteFileId)}`, { method: 'POST', cache: 'no-store' });
+          return res.ok;
+        } catch (e) { return false; }
+      }
       while (!cancelRequested && !item.cancelled) {
         try {
-          const res = await fetch('/finalize?' + new URLSearchParams({ session_id: sessionId, filename: item.file.name, total: item.file.size.toString() }), { method: 'POST', cache: 'no-store' });
+          const res = await fetch('/finalize?' + new URLSearchParams({ session_id: sessionId, filename: item.relPath, total: item.file.size.toString() }), { method: 'POST', cache: 'no-store' });
           if (res.status === 410) {
             const txt = await res.text();
             if (txt.includes('FILE_CANCELLED')) { item.cancelled = true; item.status = 'cancelled'; return false; }
@@ -2541,32 +2979,37 @@ APP_HTML = r"""<!DOCTYPE html>
       if (!pendingItems.length) return;
       if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
 
+      const targetSnap = Object.assign({}, selectedTarget);
+      currentTransferMode = targetSnap.id === 'host_pc' ? 'host' : 'relay';
       isRunning = true;
       cancelRequested = false;
       currentSessionId = null;
       activeBatch = pendingItems;
       uploadBtn.disabled = true;
-      uploadBtn.textContent = 'Waiting for PC Approval...';
+      uploadBtn.textContent = `Waiting for ${targetSnap.name.split(' (')[0]}...`;
       showWebProgress();
       progressFill.style.width = '0%';
       pctText.textContent = '0%';
       detailsText.textContent = 'Waiting for approval...';
-      statusNote.textContent = 'Waiting for PC user to click Accept...';
+      statusNote.textContent = `Waiting for ${targetSnap.name} to tap Accept...`;
 
       let sessionId;
-      try { sessionId = await requestPcApproval(pendingItems); }
-      catch (err) {
+      try {
+        sessionId = currentTransferMode === 'relay'
+          ? await requestPhoneRelayApproval(pendingItems, targetSnap)
+          : await requestHostApproval(pendingItems);
+      } catch (err) {
         isRunning = false;
         currentSessionId = null;
         progressWrap.style.display = 'none';
         toast.className = 'toast error'; toast.textContent = err.message;
-        uploadBtn.disabled = false; uploadBtn.textContent = 'Retry Upload';
+        uploadBtn.disabled = false; uploadBtn.textContent = 'Retry Send';
         return;
       }
 
       startBackgroundKeepAlive();
       progressFill.style.background = 'var(--sky)';
-      uploadBtn.textContent = 'Uploading...';
+      uploadBtn.textContent = 'Sending...';
 
       sessionBytesSent = 0;
       sessionStartTime = Date.now();
@@ -2579,6 +3022,21 @@ APP_HTML = r"""<!DOCTYPE html>
         item.status = 'active';
         item.inFlight = {};
         const file = item.file;
+
+        if (currentTransferMode === 'relay') {
+          const fileChunks = [];
+          if (file.size === 0) fileChunks.push({ item, file, offset: 0, end: 0 });
+          else {
+            for (let off = 0; off < file.size; off += CHUNK_SIZE) {
+              fileChunks.push({ item, file, offset: off, end: Math.min(off + CHUNK_SIZE, file.size) });
+            }
+          }
+          item.uploadedBytes = 0;
+          item.remainingChunks = fileChunks.length;
+          globalChunks.push(...fileChunks);
+          continue;
+        }
+
         const serverState = await getVerifiedChunks(sessionId, item);
         if (!serverState || cancelRequested || item.cancelled) continue;
         if (serverState.complete) { item.uploadedBytes = file.size; item.status = 'done'; continue; }
@@ -2603,10 +3061,11 @@ APP_HTML = r"""<!DOCTYPE html>
 
       renderQueue();
       scheduleSmoothRender();
-      statusNote.textContent = `Transferring files simultaneously...`;
+      statusNote.textContent = `Transferring to ${targetSnap.name}...`;
 
+      const workerCount = currentTransferMode === 'relay' ? 1 : Math.min(CONCURRENCY, globalChunks.length);
       let nextIdx = 0;
-      const workers = Array.from({ length: Math.min(CONCURRENCY, globalChunks.length) }, async () => {
+      const workers = Array.from({ length: Math.max(1, workerCount) }, async () => {
         while (!cancelRequested) {
           const cIdx = nextIdx++;
           if (cIdx >= globalChunks.length) break;
@@ -2660,10 +3119,10 @@ APP_HTML = r"""<!DOCTYPE html>
         progressFill.style.width = '100%';
         progressFill.style.background = 'var(--success)';
         pctText.textContent = '100%';
-        statusNote.textContent = cancCount ? `Saved ${savedCount} file(s), ${cancCount} cancelled.` : 'All files transferred & verified.';
+        statusNote.textContent = cancCount ? `Sent ${savedCount} file(s), ${cancCount} cancelled.` : 'All files transferred & verified.';
         toast.className = 'toast success';
-        toast.textContent = `Saved ${savedCount} file${savedCount !== 1 ? 's' : ''} to PC!`;
-        notifySenderComplete(savedCount);
+        toast.textContent = `Sent ${savedCount} file${savedCount !== 1 ? 's' : ''} to ${targetSnap.name}!`;
+        notifySenderComplete(savedCount, targetSnap.name);
         scheduleHideWebProgress(2500);
       }
 
@@ -2717,6 +3176,105 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                 return "unknown", set()
             return sess["status"], set(sess.get("cancelled_files", set()))
 
+    def _serve_relay_file(self, offer, target_f):
+        file_size = target_f["size"]
+        filename = os.path.basename(target_f["name"]) or "download.bin"
+        ascii_name = filename.encode("ascii", "ignore").decode("ascii").replace('"', "") or "download.bin"
+        utf8_name = urllib.parse.quote(filename)
+        disp = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}"
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Disposition", disp)
+        self.send_header("Content-Length", str(file_size))
+        self.end_headers()
+
+        if file_size == 0:
+            with offer["lock"]:
+                target_f["status"] = "Done"
+            return
+
+        with offer["lock"]:
+            target_f["status"] = "Sending"
+        target_f["reader_ready"].set()
+
+        sent = 0
+        try:
+            while sent < file_size:
+                if offer["cancel_event"].is_set() or target_f["cancel_event"].is_set():
+                    break
+                item = target_f["queue"].get(timeout=30)
+                if item is None:
+                    break
+                self.wfile.write(item)
+                sent += len(item)
+                with offer["lock"]:
+                    target_f["sent"] = min(file_size, sent)
+        except Exception:
+            pass
+        finally:
+            if sent == file_size and not offer["cancel_event"].is_set() and not target_f["cancel_event"].is_set():
+                with offer["lock"]:
+                    target_f["sent"] = file_size
+                    target_f["status"] = "Done"
+                    if all(x["status"] in ("Done", "Cancelled") for x in offer["files"]):
+                        offer["status"] = "done"
+
+    def _serve_relay_zip(self, offer):
+        cancel_ev = offer["cancel_event"]
+        with offer["lock"]:
+            wanted_files = [f for f in offer["files"] if f["status"] != "Cancelled" and not f["cancel_event"].is_set()]
+
+        zip_name = f"PC_Drop_{len(wanted_files)}_files.zip"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Disposition", f'attachment; filename="{zip_name}"')
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+        stream = ChunkedZipStream(self.wfile, cancel_ev)
+        completed = False
+        try:
+            with zipfile.ZipFile(stream, mode="w", compression=zipfile.ZIP_STORED, allowZip64=True) as zf:
+                for f in wanted_files:
+                    if cancel_ev.is_set() or f["cancel_event"].is_set():
+                        continue
+                    with offer["lock"]:
+                        f["status"] = "Sending"
+                    f["reader_ready"].set()
+                    zinfo = zipfile.ZipInfo(
+                        filename=sanitize_rel_path(f["name"]),
+                        date_time=time.localtime()[:6],
+                    )
+                    zinfo.compress_type = zipfile.ZIP_STORED
+                    zinfo.file_size = f["size"]
+
+                    sent_f = 0
+                    with zf.open(zinfo, "w", force_zip64=(f["size"] >= 0xFFFFFFFF)) as zout:
+                        while sent_f < f["size"]:
+                            if cancel_ev.is_set() or f["cancel_event"].is_set():
+                                break
+                            chunk = f["queue"].get(timeout=30)
+                            if chunk is None:
+                                break
+                            zout.write(chunk)
+                            sent_f += len(chunk)
+                            with offer["lock"]:
+                                f["sent"] = min(f["size"], sent_f)
+                    if sent_f == f["size"] and not cancel_ev.is_set() and not f["cancel_event"].is_set():
+                        with offer["lock"]:
+                            f["sent"] = f["size"]
+                            f["status"] = "Done"
+            if not cancel_ev.is_set():
+                stream.finish()
+                completed = True
+        except Exception:
+            pass
+        finally:
+            if completed:
+                with offer["lock"]:
+                    offer["status"] = "done"
+
     def _serve_push_zip(self, offer):
         cancel_ev = offer["cancel_event"]
         with offer["lock"]:
@@ -2747,7 +3305,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     with offer["lock"]:
                         f["status"] = "Sending"
                     zinfo = zipfile.ZipInfo(
-                        filename=f["name"],
+                        filename=sanitize_rel_path(f["name"]),
                         date_time=time.localtime(os.path.getmtime(fpath))[:6],
                     )
                     zinfo.compress_type = zipfile.ZIP_STORED
@@ -3040,6 +3598,10 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
         elif parsed.path == "/network_info":
             self._send_json({"device": DEVICE_NAME, "network": get_connected_network_name(), "ip": get_local_ip()})
 
+        elif parsed.path == "/api/devices":
+            excl = params.get("exclude", [""])[0]
+            self._send_json({"devices": get_active_devices(exclude_client_id=excl)})
+
         elif parsed.path == "/approval_status":
             session_id = params.get("session_id", [""])[0]
             st, _ = self._session_info(session_id)
@@ -3127,6 +3689,50 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                 self._send_text("SESSION_CANCELLED", status=410)
                 return
             self._serve_push_zip(offer)
+
+        # ---- PHONE-TO-PHONE RELAY GET ENDPOINTS ----
+        elif parsed.path == "/api/relay/info":
+            offer_id = params.get("offer_id", [""])[0]
+            with relays_guard:
+                offer = phone_relays.get(offer_id)
+            if not offer:
+                self._send_json({"error": "Offer not found"}, status=404)
+                return
+            with offer["lock"]:
+                payload = {
+                    "offer_id": offer["offer_id"],
+                    "sender": offer["sender"],
+                    "status": offer["status"],
+                    "total_bytes": offer["total_bytes"],
+                    "files": [
+                        {"id": f["id"], "name": f["name"], "size": f["size"], "sent": f["sent"], "status": f["status"]}
+                        for f in offer["files"]
+                    ],
+                }
+            self._send_json(payload)
+
+        elif parsed.path == "/api/relay/download":
+            offer_id = params.get("offer_id", [""])[0]
+            file_id = params.get("file_id", [""])[0]
+            with relays_guard:
+                offer = phone_relays.get(offer_id)
+            if not offer or offer["status"] in ("rejected", "cancelled"):
+                self._send_text("SESSION_CANCELLED", status=410)
+                return
+            target_f = next((f for f in offer["files"] if f["id"] == file_id), None)
+            if not target_f or target_f["cancel_event"].is_set() or target_f["status"] == "Cancelled":
+                self._send_text("FILE_CANCELLED", status=410)
+                return
+            self._serve_relay_file(offer, target_f)
+
+        elif parsed.path == "/api/relay/download_zip":
+            offer_id = params.get("offer_id", [""])[0]
+            with relays_guard:
+                offer = phone_relays.get(offer_id)
+            if not offer or offer["status"] in ("rejected", "cancelled"):
+                self._send_text("SESSION_CANCELLED", status=410)
+                return
+            self._serve_relay_zip(offer)
 
         elif parsed.path == "/api/browse":
             req_path = params.get("path", [""])[0]
@@ -3216,8 +3822,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
 
         elif parsed.path == "/status":
             session_id = params.get("session_id", [""])[0]
-            raw_name = params.get("filename", ["upload.bin"])[0]
-            safe_name = os.path.basename(raw_name) or "upload.bin"
+            safe_rel = sanitize_rel_path(params.get("filename", ["upload.bin"])[0])
             total = int(params.get("total", ["0"])[0])
 
             if session_id:
@@ -3225,21 +3830,20 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                 if st == "cancelled":
                     self._send_text("SESSION_CANCELLED", status=410)
                     return
-                if safe_name in canc_files:
+                if safe_rel in canc_files:
                     self._send_text("FILE_CANCELLED", status=410)
                     return
 
             target_dir = get_session_dir(session_id)
-            part_path = os.path.join(target_dir, safe_name + ".part")
-            final_path = os.path.join(target_dir, safe_name)
-            file_key = os.path.join(target_dir, safe_name)
+            final_path = rel_to_os_path(target_dir, safe_rel)
+            part_path = final_path + ".part"
 
-            lock = get_file_lock(file_key)
+            lock = get_file_lock(final_path)
             with lock:
-                if os.path.exists(final_path) and os.path.getsize(final_path) == total and not os.path.exists(get_meta_path(target_dir, safe_name)):
+                if os.path.exists(final_path) and os.path.getsize(final_path) == total and not os.path.exists(get_meta_path(target_dir, safe_rel)):
                     payload = {"complete": True, "chunks": {}}
                 elif os.path.exists(part_path):
-                    meta = load_meta(target_dir, safe_name, total)
+                    meta = load_meta(target_dir, safe_rel, total)
                     payload = {"complete": False, "chunks": meta["chunks"]}
                 else:
                     payload = {"complete": False, "chunks": {}}
@@ -3280,6 +3884,165 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                 if c:
                     c["event"].set()
             self._send_json({"ok": True})
+            return
+
+        # ---- PHONE-TO-PHONE RELAY POST ENDPOINTS ----
+        if parsed.path == "/api/relay/offer":
+            content_length = int(self.headers.get("Content-Length", 0))
+            raw_body = self.rfile.read(content_length).decode("utf-8", errors="replace")
+            data = json.loads(raw_body or "{}")
+            target_cid = str(data.get("target_client_id", "")).strip()
+            raw_files = data.get("files", [])
+            total_bytes = int(data.get("total_bytes", 0))
+            sender_name = parse_device_name(self.headers.get("User-Agent", ""), self.client_address[0])
+
+            import queue as pyqueue
+            files = []
+            for idx, f in enumerate(raw_files):
+                files.append({
+                    "id": str(f.get("id", idx)),
+                    "name": sanitize_rel_path(f.get("name", "file.bin")),
+                    "size": int(f.get("size", 0)),
+                    "sent": 0,
+                    "status": "Waiting",
+                    "queue": pyqueue.Queue(maxsize=32),
+                    "reader_ready": threading.Event(),
+                    "cancel_event": threading.Event(),
+                })
+
+            offer_id = "rel_" + str(uuid.uuid4())[:8]
+            offer = {
+                "offer_id": offer_id,
+                "sender": sender_name,
+                "target_client_id": target_cid,
+                "files": files,
+                "total_bytes": total_bytes,
+                "status": "pending",
+                "cancel_event": threading.Event(),
+                "lock": threading.Lock(),
+            }
+            with relays_guard:
+                phone_relays[offer_id] = offer
+
+            with web_clients_guard:
+                target_client = web_clients.get(target_cid)
+                if not target_client:
+                    self._send_json({"error": "Target device offline"}, status=404)
+                    return
+                target_client["pending_offers"].append({
+                    "action": "relay_offer",
+                    "offer_id": offer_id,
+                    "sender": sender_name,
+                    "total_bytes": total_bytes,
+                    "files": [{"id": f["id"], "name": f["name"], "size": f["size"]} for f in files],
+                })
+                target_client["event"].set()
+
+            self._send_json({"offer_id": offer_id, "status": "pending"})
+            return
+
+        if parsed.path == "/api/relay/respond":
+            offer_id = params.get("offer_id", [""])[0]
+            action = params.get("action", ["rejected"])[0]
+            with relays_guard:
+                offer = phone_relays.get(offer_id)
+            if offer:
+                with offer["lock"]:
+                    if action == "accepted":
+                        offer["status"] = "accepted"
+                    elif action in ("rejected", "cancelled"):
+                        offer["status"] = action
+                        offer["cancel_event"].set()
+                        for f in offer["files"]:
+                            f["cancel_event"].set()
+                            f["reader_ready"].set()
+                            try:
+                                f["queue"].put_nowait(None)
+                            except Exception:
+                                pass
+                if action == "cancelled":
+                    with web_clients_guard:
+                        tc = web_clients.get(offer["target_client_id"])
+                        if tc:
+                            tc["pending_offers"].append({"action": "cancel", "offer_id": offer_id})
+                            tc["event"].set()
+            self._send_json({"ok": True})
+            return
+
+        if parsed.path == "/api/relay/cancel_file":
+            offer_id = params.get("offer_id", [""])[0]
+            file_id = params.get("file_id", [""])[0]
+            with relays_guard:
+                offer = phone_relays.get(offer_id)
+            if offer:
+                with offer["lock"]:
+                    tf = next((f for f in offer["files"] if f["id"] == file_id), None)
+                    if tf:
+                        tf["cancel_event"].set()
+                        tf["status"] = "Cancelled"
+                        tf["reader_ready"].set()
+                        try:
+                            tf["queue"].put_nowait(None)
+                        except Exception:
+                            pass
+                with web_clients_guard:
+                    tc = web_clients.get(offer["target_client_id"])
+                    if tc:
+                        tc["pending_offers"].append({"action": "cancel_file", "offer_id": offer_id, "file_id": file_id})
+                        tc["event"].set()
+            self._send_json({"ok": True})
+            return
+
+        if parsed.path == "/api/relay/upload_chunk":
+            offer_id = params.get("offer_id", [""])[0]
+            file_id = params.get("file_id", [""])[0]
+            content_length = int(self.headers.get("Content-Length", 0))
+            with relays_guard:
+                offer = phone_relays.get(offer_id)
+            if not offer or offer["cancel_event"].is_set() or offer["status"] in ("rejected", "cancelled"):
+                self._send_text("SESSION_CANCELLED", status=410)
+                return
+            tf = next((f for f in offer["files"] if f["id"] == file_id), None)
+            if not tf or tf["cancel_event"].is_set() or tf["status"] == "Cancelled":
+                self._send_text("FILE_CANCELLED", status=410)
+                return
+
+            # Wait up to 30s for receiving phone to start downloading this file
+            if not tf["reader_ready"].wait(timeout=30):
+                self._send_text("FILE_CANCELLED", status=410)
+                return
+
+            remaining = content_length
+            while remaining > 0:
+                if offer["cancel_event"].is_set() or tf["cancel_event"].is_set():
+                    self._send_text("FILE_CANCELLED", status=410)
+                    return
+                buf = self.rfile.read(min(STREAM_BUF, remaining))
+                if not buf:
+                    break
+                remaining -= len(buf)
+                while not offer["cancel_event"].is_set() and not tf["cancel_event"].is_set():
+                    try:
+                        tf["queue"].put(buf, timeout=0.5)
+                        break
+                    except Exception:
+                        continue
+            self._send_text("OK", status=200)
+            return
+
+        if parsed.path == "/api/relay/finalize":
+            offer_id = params.get("offer_id", [""])[0]
+            file_id = params.get("file_id", [""])[0]
+            with relays_guard:
+                offer = phone_relays.get(offer_id)
+            if offer:
+                tf = next((f for f in offer["files"] if f["id"] == file_id), None)
+                if tf:
+                    try:
+                        tf["queue"].put(None, timeout=5)
+                    except Exception:
+                        pass
+            self._send_text("DONE", status=200)
             return
 
         if parsed.path == "/api/push/cancel_file":
@@ -3329,9 +4092,9 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
 
         if parsed.path == "/cancel_file":
             session_id = params.get("session_id", [""])[0]
-            safe_name = os.path.basename(params.get("filename", [""])[0])
-            if session_id and safe_name:
-                cancel_incoming_single_file(session_id, safe_name)
+            raw_rel = params.get("filename", [""])[0]
+            if session_id and raw_rel:
+                cancel_incoming_single_file(session_id, raw_rel)
             self._send_json({"ok": True})
             return
 
@@ -3343,7 +4106,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     sess["status"] = "cancelled"
                     sess.get("in_flight", {}).clear()
                     f_upd = {
-                        os.path.basename(f["name"]): (
+                        f["name"]: (
                             1.0 if f.get("status") == "Done" else 0.0,
                             "Done" if f.get("status") == "Done" else "Cancelled",
                         )
@@ -3373,7 +4136,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
 
             tracked_files = [
                 {
-                    "name": os.path.basename(f.get("name", "upload.bin")) or "upload.bin",
+                    "name": sanitize_rel_path(f.get("name", "upload.bin")),
                     "size": int(f.get("size", 0)),
                     "received": 0,
                     "status": "Queued",
@@ -3407,8 +4170,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
             return
 
         session_id = params.get("session_id", [""])[0]
-        raw_name = params.get("filename", ["upload.bin"])[0]
-        safe_name = os.path.basename(raw_name) or "upload.bin"
+        safe_rel = sanitize_rel_path(params.get("filename", ["upload.bin"])[0])
 
         st, canc_files = self._session_info(session_id)
         if st == "cancelled":
@@ -3417,16 +4179,16 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
         if st != "approved":
             self.send_error(403, "Transfer not approved")
             return
-        if safe_name in canc_files:
+        if safe_rel in canc_files:
             self._send_text("FILE_CANCELLED", status=410)
             return
 
         total = int(params.get("total", ["0"])[0])
         target_dir = get_session_dir(session_id)
-        os.makedirs(target_dir, exist_ok=True)
-        part_path = os.path.join(target_dir, safe_name + ".part")
-        final_path = os.path.join(target_dir, safe_name)
-        file_key = os.path.join(target_dir, safe_name)
+        final_path = rel_to_os_path(target_dir, safe_rel)
+        os.makedirs(os.path.dirname(final_path), exist_ok=True)
+        part_path = final_path + ".part"
+        file_key = final_path
 
         if parsed.path == "/upload_chunk":
             offset = int(params.get("offset", ["0"])[0])
@@ -3442,7 +4204,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     if cur_st == "cancelled":
                         self._send_text("SESSION_CANCELLED", status=410)
                         return
-                    if safe_name in cur_canc:
+                    if safe_rel in cur_canc:
                         self._send_text("FILE_CANCELLED", status=410)
                         return
 
@@ -3460,9 +4222,9 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                             if sess:
                                 if sess["start_time"] is None:
                                     sess["start_time"] = now
-                                sess["in_flight"].setdefault(safe_name, {})[offset] = len(chunk_data)
+                                sess["in_flight"].setdefault(safe_rel, {})[offset] = len(chunk_data)
                                 act = [f for f in sess["files"] if f["status"] != "Cancelled"]
-                                f_obj = next((f for f in act if f["name"] == safe_name), None)
+                                f_obj = next((f for f in act if f["name"] == safe_rel), None)
                                 f_bytes = _sess_file_progress_bytes(sess, f_obj) if f_obj else len(chunk_data)
                                 tot_rec = sum(_sess_file_progress_bytes(sess, f) for f in act)
                                 tot_all = sum(f["size"] for f in act) or 1
@@ -3479,7 +4241,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                             session_id,
                             f"Receiving from {dev} ({int(overall_pct * 100)}% • {speed_mbs:.1f} MB/s / {speed_mbps:.0f} Mbps)",
                             overall_pct,
-                            {safe_name: (f_pct, f"{format_size(f_bytes)} / {format_size(total)} ({int(f_pct * 100)}%)")},
+                            {safe_rel: (f_pct, f"{format_size(f_bytes)} / {format_size(total)} ({int(f_pct * 100)}%)")},
                             state="active",
                         )
 
@@ -3493,7 +4255,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     if cur_st == "cancelled":
                         self._send_text("SESSION_CANCELLED", status=410)
                         return
-                    if safe_name in cur_canc:
+                    if safe_rel in cur_canc:
                         self._send_text("FILE_CANCELLED", status=410)
                         return
 
@@ -3505,10 +4267,10 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                         f.seek(offset)
                         f.write(chunk_data)
 
-                    meta = load_meta(target_dir, safe_name, total)
+                    meta = load_meta(target_dir, safe_rel, total)
                     meta["chunks"][str(offset)] = len(chunk_data)
                     if len(meta["chunks"]) % 4 == 0:
-                        save_meta(target_dir, safe_name, meta)
+                        save_meta(target_dir, safe_rel, meta)
                     verified_bytes = sum(meta["chunks"].values())
 
                 with sessions_guard:
@@ -3516,13 +4278,13 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     if sess:
                         if sess["start_time"] is None:
                             sess["start_time"] = time.time()
-                        sess["in_flight"].get(safe_name, {}).pop(offset, None)
+                        sess["in_flight"].get(safe_rel, {}).pop(offset, None)
                         for f_entry in sess["files"]:
-                            if f_entry["name"] == safe_name and f_entry["status"] != "Cancelled":
+                            if f_entry["name"] == safe_rel and f_entry["status"] != "Cancelled":
                                 f_entry["received"] = verified_bytes
                                 f_entry["status"] = "Receiving"
                         act = [f for f in sess["files"] if f["status"] != "Cancelled"]
-                        f_obj = next((f for f in act if f["name"] == safe_name), None)
+                        f_obj = next((f for f in act if f["name"] == safe_rel), None)
                         f_bytes = _sess_file_progress_bytes(sess, f_obj) if f_obj else verified_bytes
                         tot_rec = sum(_sess_file_progress_bytes(sess, f) for f in act)
                         tot_all = sum(f["size"] for f in act) or 1
@@ -3539,7 +4301,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     session_id,
                     f"Receiving from {dev} ({int(overall_pct * 100)}% • {speed_mbs:.1f} MB/s / {speed_mbps:.0f} Mbps)",
                     overall_pct,
-                    {safe_name: (f_pct, f"{format_size(f_bytes)} / {format_size(total)} ({int(f_pct * 100)}%)")},
+                    {safe_rel: (f_pct, f"{format_size(f_bytes)} / {format_size(total)} ({int(f_pct * 100)}%)")},
                     state="active",
                 )
                 self._send_text("OK", status=200)
@@ -3547,7 +4309,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                 with sessions_guard:
                     sess = transfer_sessions.get(session_id)
                     if sess:
-                        sess["in_flight"].get(safe_name, {}).pop(offset, None)
+                        sess["in_flight"].get(safe_rel, {}).pop(offset, None)
 
         elif parsed.path == "/finalize":
             lock = get_file_lock(file_key)
@@ -3556,11 +4318,11 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                 if cur_st == "cancelled":
                     self._send_text("SESSION_CANCELLED", status=410)
                     return
-                if safe_name in cur_canc:
+                if safe_rel in cur_canc:
                     self._send_text("FILE_CANCELLED", status=410)
                     return
 
-                meta = load_meta(target_dir, safe_name, total)
+                meta = load_meta(target_dir, safe_rel, total)
                 verified_bytes = sum(meta["chunks"].values())
 
                 if verified_bytes != total:
@@ -3576,7 +4338,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                         os.remove(final_path)
                     os.rename(part_path, final_path)
 
-                meta_path = get_meta_path(target_dir, safe_name)
+                meta_path = get_meta_path(target_dir, safe_rel)
                 if os.path.exists(meta_path):
                     os.remove(meta_path)
                 meta_cache.pop(file_key, None)
@@ -3591,9 +4353,9 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                 done_count = 1
                 tot_all = total
                 if sess:
-                    sess["in_flight"].pop(safe_name, None)
+                    sess["in_flight"].pop(safe_rel, None)
                     for f_entry in sess["files"]:
-                        if f_entry["name"] == safe_name:
+                        if f_entry["name"] == safe_rel:
                             f_entry["received"] = total
                             f_entry["status"] = "Done"
                     all_finished = all(f["status"] in ("Done", "Cancelled") for f in sess["files"])
@@ -3611,7 +4373,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     session_id,
                     f"Saved {done_count} file(s) from {dev} ({format_size(tot_all)} @ {avg_mbs:.1f} MB/s)",
                     1.0,
-                    {safe_name: (1.0, "Done")},
+                    {safe_rel: (1.0, "Done")},
                     state="done",
                 )
                 send_pc_notification(
@@ -3623,7 +4385,7 @@ class FileTransferHandler(SimpleHTTPRequestHandler):
                     session_id,
                     f"Receiving from {dev} ({int(overall_pct * 100)}%)",
                     overall_pct,
-                    {safe_name: (1.0, "Done")},
+                    {safe_rel: (1.0, "Done")},
                     state="active",
                 )
             self._send_text("DONE", status=200)
@@ -3686,7 +4448,7 @@ def open_peer_browser(root, peer_name, peer_ip, peer_port):
     up_btn.pack(side="left", padx=(0, 8))
 
     path_lbl = ctk.CTkLabel(
-        top_bar, text="Loading...", anchor="w", fg_color=C_SIDEBAR, corner_radius=8,
+        top_bar, text="Loading...", anchor="w", fg_color=C_SIDEBAR, scrollbar_button_color=C_SCROLL, scrollbar_button_hover_color=C_SCROLL_HOV, corner_radius=8,
         padx=12, height=32, text_color=C_SKY, font=("Segoe UI", 11)
     )
     path_lbl.pack(side="left", expand=True, fill="x")
@@ -3694,7 +4456,7 @@ def open_peer_browser(root, peer_name, peer_ip, peer_port):
     quick_frame = ctk.CTkFrame(win, fg_color="transparent")
     quick_frame.pack(fill="x", padx=16, pady=(0, 8))
 
-    scroll = ctk.CTkScrollableFrame(win, fg_color=C_SIDEBAR, corner_radius=12, border_width=1, border_color=C_BORDER)
+    scroll = ctk.CTkScrollableFrame(win, fg_color=C_SIDEBAR, scrollbar_button_color=C_SCROLL, scrollbar_button_hover_color=C_SCROLL_HOV, corner_radius=12, border_width=1, border_color=C_BORDER)
     scroll.pack(fill="both", expand=True, padx=16, pady=(0, 16))
 
     def load_path(target):
@@ -3817,15 +4579,13 @@ def open_push_qr_modal(root, offer_id, file_count):
         qr = qrcode.QRCode(box_size=6, border=2)
         qr.add_data(target_url)
         qr.make(fit=True)
-        img = qr.make_image(fill_color="#11131c", back_color="#ffffff").resize((190, 190))
+        img = qr.make_image(fill_color="#09090b", back_color="#ffffff").resize((190, 190))
         ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(190, 190))
         lbl = ctk.CTkLabel(qr_holder, image=ctk_img, text="")
         lbl.image = ctk_img
         lbl.pack(padx=8, pady=8)
 
     return modal
-
-
 def start_http_server():
     global PORT
     for candidate in range(8000, 8020):
@@ -3837,8 +4597,6 @@ def start_http_server():
         except OSError:
             continue
     raise RuntimeError("Ports 8000–8019 are all in use.")
-
-
 # ---- SLEEK MODERN DESKTOP GUI (WINDOWS & LINUX) ----
 def launch_gui():
     global ALLOW_ALL_DRIVES, approval_prompt_callback
@@ -3854,7 +4612,20 @@ def launch_gui():
         return
 
     ctk.set_appearance_mode("dark")
-    root = ctk.CTk(fg_color=C_BG)
+    use_tk_dnd = False
+    if HAS_TK_DND and platform.system() != "Windows":
+        try:
+            class DnDCTk(ctk.CTk, TkinterDnD.DnDWrapper):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    self.TkdndVersion = TkinterDnD._require(self)
+            root = DnDCTk(fg_color=C_BG)
+            use_tk_dnd = True
+        except Exception:
+            root = ctk.CTk(fg_color=C_BG)
+    else:
+        root = ctk.CTk(fg_color=C_BG)
+
     root.title("PC Drop")
     root.geometry("900x620")
     root.minsize(800, 560)
@@ -3969,7 +4740,7 @@ def launch_gui():
     ctk.CTkLabel(recv_view, text="Receive Files", anchor="w", text_color=C_TEXT, font=("Segoe UI", 22, "bold")).pack(anchor="w")
     ctk.CTkLabel(
         recv_view,
-        text="Scan the QR code on Android/iOS or send directly from another PC running PC Drop.",
+        text="Scan the QR code on iPhone/Android or send files & folders from another PC.",
         anchor="w",
         text_color=C_MUTED,
         font=("Segoe UI", 12),
@@ -3989,7 +4760,7 @@ def launch_gui():
         qr = qrcode.QRCode(box_size=6, border=1)
         qr.add_data(target_url)
         qr.make(fit=True)
-        img = qr.make_image(fill_color="#11131c", back_color="#ffffff").resize((148, 148))
+        img = qr.make_image(fill_color="#09090b", back_color="#ffffff").resize((148, 148))
         ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(148, 148))
         qr_lbl.configure(image=ctk_img)
         qr_lbl.image = ctk_img
@@ -4057,7 +4828,7 @@ def launch_gui():
         progress_color=C_ACCENT, button_color="#ffffff", width=46
     ).pack(side="right", padx=18)
 
-    # ----------------- SEND VIEW -----------------
+    # ----------------- SEND VIEW (WITH DRAG & DROP + FOLDER SUPPORT) -----------------
     send_view = ctk.CTkFrame(content_area, fg_color="transparent")
 
     send_head = ctk.CTkFrame(send_view, fg_color="transparent")
@@ -4065,18 +4836,30 @@ def launch_gui():
 
     head_left = ctk.CTkFrame(send_head, fg_color="transparent")
     head_left.pack(side="left")
-    ctk.CTkLabel(head_left, text="Send Files", anchor="w", text_color=C_TEXT, font=("Segoe UI", 22, "bold")).pack(anchor="w")
+    ctk.CTkLabel(head_left, text="Send Files & Folders", anchor="w", text_color=C_TEXT, font=("Segoe UI", 22, "bold")).pack(anchor="w")
     ctk.CTkLabel(
-        head_left, text="Pick files below, then send to any nearby PC or Android phone.",
+        head_left, text="Drag & drop files or whole folders below, then send to any PC or phone.",
         anchor="w", text_color=C_MUTED, font=("Segoe UI", 12)
     ).pack(anchor="w")
 
-    selected_send_files = []
+    selected_send_paths = []
+
+    def add_paths_to_selection(paths):
+        added = False
+        for p in paths:
+            if p and os.path.exists(p):
+                norm = os.path.abspath(p)
+                if norm not in selected_send_paths:
+                    selected_send_paths.append(norm)
+                    added = True
+        if added:
+            switch_view("send")
+            render_selected_files()
 
     def send_via_qr_to_phone():
-        if not selected_send_files:
+        if not selected_send_paths:
             pick_native_files()
-            if not selected_send_files:
+            if not selected_send_paths:
                 return
         qr_modal_ref = [None]
 
@@ -4088,13 +4871,14 @@ def launch_gui():
             root.after(0, _close)
 
         offer_id = create_phone_push_offer(
-            list(selected_send_files),
+            list(selected_send_paths),
             target_client_id=None,
             target_name="Phone (QR)",
             on_accepted_cb=_auto_close_qr,
         )
         if offer_id:
-            qr_modal_ref[0] = open_push_qr_modal(root, offer_id, len(selected_send_files))
+            expanded_cnt = len(expand_paths_to_entries(selected_send_paths))
+            qr_modal_ref[0] = open_push_qr_modal(root, offer_id, expanded_cnt)
             clear_native_files()
 
     ctk.CTkButton(
@@ -4119,59 +4903,92 @@ def launch_gui():
     selected_header.pack(side="left")
 
     def clear_native_files():
-        selected_send_files.clear()
+        selected_send_paths.clear()
         render_selected_files()
 
     def pick_native_files():
         chosen = filedialog.askopenfilenames(title="Select Files to Send")
         if chosen:
-            for p in chosen:
-                if p not in selected_send_files:
-                    selected_send_files.append(p)
-            render_selected_files()
+            add_paths_to_selection(chosen)
+
+    def pick_native_folder():
+        chosen = filedialog.askdirectory(title="Select Folder to Send")
+        if chosen:
+            add_paths_to_selection([chosen])
 
     ctk.CTkButton(
-        fc_top, text="+ Add", width=64, height=28, corner_radius=8,
+        fc_top, text="+ Folder", width=70, height=28, corner_radius=8,
+        fg_color=C_CARD_ALT, hover_color=C_HOVER, border_width=1, border_color=C_BORDER,
+        font=("Segoe UI", 11, "bold"), command=pick_native_folder
+    ).pack(side="right", padx=(4, 0))
+    ctk.CTkButton(
+        fc_top, text="+ Files", width=62, height=28, corner_radius=8,
         fg_color=C_ACCENT, hover_color=C_ACCENT_HOV, font=("Segoe UI", 11, "bold"), command=pick_native_files
     ).pack(side="right")
     ctk.CTkButton(
-        fc_top, text="Clear", width=50, height=28, corner_radius=8,
+        fc_top, text="Clear", width=46, height=28, corner_radius=8,
         fg_color="transparent", hover_color=C_HOVER, text_color=C_MUTED, font=("Segoe UI", 11), command=clear_native_files
     ).pack(side="right", padx=(0, 4))
 
-    selected_scroll = ctk.CTkScrollableFrame(files_card, fg_color=C_SIDEBAR, corner_radius=10)
+    selected_scroll = ctk.CTkScrollableFrame(files_card, fg_color=C_SIDEBAR, scrollbar_button_color=C_SCROLL, scrollbar_button_hover_color=C_SCROLL_HOV, corner_radius=10)
     selected_scroll.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+
+    # Hook native Windows drag-and-drop or Linux tkinterdnd2
+    if platform.system() == "Windows":
+        enable_native_windows_drop(root, add_paths_to_selection)
+    elif use_tk_dnd:
+        try:
+            root.drop_target_register(DND_FILES)
+            root.dnd_bind("<<Drop>>", lambda e: add_paths_to_selection(root.tk.splitlist(e.data)))
+        except Exception:
+            pass
 
     def render_selected_files():
         for c in selected_scroll.winfo_children():
             c.destroy()
-        if not selected_send_files:
+        if not selected_send_paths:
             selected_header.configure(text="Selection (0)", text_color=C_TEXT)
             ctk.CTkLabel(
                 selected_scroll,
-                text="Click '+ Add' to pick files\nto send to PC or Android.",
+                text="Drag & drop files or folders here\nor click '+ Files' / '+ Folder'.",
                 text_color=C_DIM,
                 font=("Segoe UI", 12),
             ).pack(pady=50)
             return
 
-        tot = sum(os.path.getsize(p) for p in selected_send_files if os.path.isfile(p))
-        selected_header.configure(text=f"Selection ({len(selected_send_files)} • {format_size(tot)})", text_color=C_SKY)
-        for p in list(selected_send_files):
-            sz = os.path.getsize(p) if os.path.isfile(p) else 0
+        expanded = expand_paths_to_entries(selected_send_paths)
+        tot = sum(e["size"] for e in expanded)
+        selected_header.configure(text=f"Selection ({len(expanded)} file(s) • {format_size(tot)})", text_color=C_SKY)
+        for p in list(selected_send_paths):
+            is_dir = os.path.isdir(p)
+            if is_dir:
+                sub_entries = expand_paths_to_entries([p])
+                sz_txt = f"Folder • {len(sub_entries)} file(s) ({format_size(sum(x['size'] for x in sub_entries))})"
+                icon_prefix = "📁 "
+            else:
+                sz = os.path.getsize(p) if os.path.isfile(p) else 0
+                sz_txt = format_size(sz)
+                icon_prefix = ""
+
             row = ctk.CTkFrame(selected_scroll, fg_color=C_CARD, corner_radius=8, border_width=1, border_color=C_BORDER)
             row.pack(fill="x", pady=3, padx=2)
 
             info_f = ctk.CTkFrame(row, fg_color="transparent")
             info_f.pack(side="left", padx=10, pady=6, expand=True, fill="x")
-            ctk.CTkLabel(info_f, text=short_path(os.path.basename(p), 26), anchor="w", text_color=C_TEXT, font=("Segoe UI", 11, "bold")).pack(anchor="w")
-            ctk.CTkLabel(info_f, text=format_size(sz), anchor="w", text_color=C_MUTED, font=("Segoe UI", 10)).pack(anchor="w")
+            ctk.CTkLabel(
+                info_f,
+                text=f"{icon_prefix}{short_path(os.path.basename(p), 26)}",
+                anchor="w",
+                text_color=C_SKY if is_dir else C_TEXT,
+                font=("Segoe UI", 11, "bold"),
+            ).pack(anchor="w")
+            ctk.CTkLabel(info_f, text=sz_txt, anchor="w", text_color=C_MUTED, font=("Segoe UI", 10)).pack(anchor="w")
 
             ctk.CTkButton(
                 row, text="✕", width=28, height=28, corner_radius=7,
                 fg_color="transparent", hover_color=C_RED_HOV, text_color=C_MUTED,
                 font=("Segoe UI", 12),
-                command=lambda path=p: (selected_send_files.remove(path), render_selected_files()),
+                command=lambda path=p: (selected_send_paths.remove(path), render_selected_files()),
             ).pack(side="right", padx=6)
 
     render_selected_files()
@@ -4184,18 +5001,18 @@ def launch_gui():
     ctk.CTkLabel(dc_top, text="Nearby Devices", anchor="w", text_color=C_TEXT, font=("Segoe UI", 13, "bold")).pack(side="left")
     ctk.CTkLabel(dc_top, text="Auto-scanning", text_color=C_GREEN, font=("Segoe UI", 10, "bold")).pack(side="right")
 
-    peers_scroll = ctk.CTkScrollableFrame(dev_card, fg_color=C_SIDEBAR, corner_radius=10)
+    peers_scroll = ctk.CTkScrollableFrame(dev_card, fg_color=C_SIDEBAR, scrollbar_button_color=C_SCROLL, scrollbar_button_hover_color=C_SCROLL_HOV, corner_radius=10)
     peers_scroll.pack(fill="both", expand=True, padx=12, pady=(0, 8))
 
     def trigger_send_to_device(dev):
-        if not selected_send_files:
+        if not selected_send_paths:
             pick_native_files()
-            if not selected_send_files:
+            if not selected_send_paths:
                 return
-        files_copy = list(selected_send_files)
+        paths_copy = list(selected_send_paths)
 
         if dev["type"] in ("phone", "web"):
-            create_phone_push_offer(files_copy, target_client_id=dev["id"], target_name=dev["name"])
+            create_phone_push_offer(paths_copy, target_client_id=dev["id"], target_name=dev["name"])
             clear_native_files()
         else:
             def _done(ok, msg):
@@ -4206,7 +5023,7 @@ def launch_gui():
 
             threading.Thread(
                 target=send_files_to_peer_thread,
-                args=(dev["ip"], dev["port"], dev["name"], files_copy, _done),
+                args=(dev["ip"], dev["port"], dev["name"], paths_copy, _done),
                 daemon=True,
             ).start()
 
@@ -4344,7 +5161,7 @@ def launch_gui():
     td_overall_bar.set(0)
     td_overall_bar.pack(fill="x", padx=16, pady=(0, 8))
 
-    td_files_scroll = ctk.CTkScrollableFrame(transfer_drawer, height=115, fg_color=C_SIDEBAR, corner_radius=10)
+    td_files_scroll = ctk.CTkScrollableFrame(transfer_drawer, height=115, fg_color=C_SIDEBAR, scrollbar_button_color=C_SCROLL, scrollbar_button_hover_color=C_SCROLL_HOV, corner_radius=10)
     td_files_scroll.pack(fill="x", padx=14, pady=(0, 12))
 
     def render_transfer_frame():
@@ -4622,7 +5439,7 @@ def launch_gui():
                 command=pick_incoming_folder
             ).pack(side="right", padx=8, pady=5)
 
-            preview_scroll = ctk.CTkScrollableFrame(modal, fg_color=C_SIDEBAR, corner_radius=12, border_width=1, border_color=C_BORDER)
+            preview_scroll = ctk.CTkScrollableFrame(modal, fg_color=C_SIDEBAR, scrollbar_button_color=C_SCROLL, scrollbar_button_hover_color=C_SCROLL_HOV, corner_radius=12, border_width=1, border_color=C_BORDER)
             preview_scroll.pack(side="top", fill="both", expand=True, padx=20, pady=(0, 4))
 
             def render_preview():

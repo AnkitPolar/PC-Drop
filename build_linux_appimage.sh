@@ -9,6 +9,7 @@ echo "[2/4] Building Linux binary with PyInstaller..."
 pyinstaller --clean --noconfirm --onedir --windowed \
   --add-data "icon.ico:." \
   --collect-all customtkinter \
+  --collect-all tkinterdnd2 \
   --hidden-import PIL._tkinter_finder \
   --hidden-import PIL.ImageTk \
   --name "pc-drop" \
