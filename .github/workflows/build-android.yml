@@ -26,6 +26,9 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -34,7 +37,7 @@ jobs:
       - name: Build PC_Drop-Android.apk
         working-directory: android
         run: |
-          gradle assembleDebug
+          gradle assembleDebug --stacktrace --no-daemon
           mkdir -p ../Output
           cp app/build/outputs/apk/debug/app-debug.apk ../Output/PC_Drop-Android.apk
 
